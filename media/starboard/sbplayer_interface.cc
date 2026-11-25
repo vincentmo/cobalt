@@ -15,9 +15,12 @@
 #include "media/starboard/sbplayer_interface.h"
 
 #include <atomic>
+#include <cstring>
 #include <string>
 
 #include "base/logging.h"
+#include "build/build_config.h"
+#include "starboard/extension/experimental/player_metrics.h"
 #include "starboard/system.h"
 
 namespace media {
@@ -25,6 +28,30 @@ namespace media {
 namespace {
 
 std::atomic<SbPlayerInterface*> g_sbplayer_interface_for_testing{nullptr};
+
+void ZeroVideoFrameMetricsOutputs(
+    uint64_t* out_decoded_video_frames,
+    bool* out_has_decoded_video_frames,
+    uint64_t* out_presented_video_frames,
+    bool* out_has_presented_video_frames,
+    uint8_t* out_presented_video_frames_accuracy) {
+  if (out_decoded_video_frames) {
+    *out_decoded_video_frames = 0;
+  }
+  if (out_has_decoded_video_frames) {
+    *out_has_decoded_video_frames = false;
+  }
+  if (out_presented_video_frames) {
+    *out_presented_video_frames = 0;
+  }
+  if (out_has_presented_video_frames) {
+    *out_has_presented_video_frames = false;
+  }
+  if (out_presented_video_frames_accuracy) {
+    *out_presented_video_frames_accuracy =
+        kStarboardExtensionPresentedFramesAccuracyUnknown;
+  }
+}
 
 }  // namespace
 
@@ -126,6 +153,74 @@ void DefaultSbPlayerInterface::GetInfo(SbPlayer player,
   media_metrics_provider_.StartTrackingAction(MediaAction::SBPLAYER_GET_INFO);
   SbPlayerGetInfo(player, out_player_info);
   media_metrics_provider_.EndTrackingAction(MediaAction::SBPLAYER_GET_INFO);
+}
+
+// static
+bool DefaultSbPlayerInterface::ValidatePlayerMetricsApi(
+    const StarboardExtensionPlayerMetricsApi* api) {
+  return api && api->name &&
+         std::strcmp(api->name, kStarboardExtensionPlayerMetricsName) == 0 &&
+         api->version >= 1 && api->GetVideoFrameMetrics;
+}
+
+// static
+bool DefaultSbPlayerInterface::InvokePlayerMetricsApi(
+    const StarboardExtensionPlayerMetricsApi* api,
+    SbPlayer player,
+    uint64_t* out_decoded_video_frames,
+    bool* out_has_decoded_video_frames,
+    uint64_t* out_presented_video_frames,
+    bool* out_has_presented_video_frames,
+    uint8_t* out_presented_video_frames_accuracy) {
+  if (!api || !api->GetVideoFrameMetrics ||
+      !api->GetVideoFrameMetrics(player, out_decoded_video_frames,
+                                 out_has_decoded_video_frames,
+                                 out_presented_video_frames,
+                                 out_has_presented_video_frames,
+                                 out_presented_video_frames_accuracy)) {
+    ZeroVideoFrameMetricsOutputs(
+        out_decoded_video_frames, out_has_decoded_video_frames,
+        out_presented_video_frames, out_has_presented_video_frames,
+        out_presented_video_frames_accuracy);
+    return false;
+  }
+  // Sanitize untrusted output at the Starboard boundary so out-of-range
+  // accuracy values (> LowerBound) cannot poison SbPlayerBridge's monotonic
+  // latch or fail Mojo StructTraits::Read().
+  if (out_presented_video_frames_accuracy &&
+      *out_presented_video_frames_accuracy >
+          kStarboardExtensionPresentedFramesAccuracyLowerBound) {
+    *out_presented_video_frames_accuracy =
+        kStarboardExtensionPresentedFramesAccuracyUnknown;
+  }
+  return true;
+}
+
+bool DefaultSbPlayerInterface::GetVideoFrameMetrics(
+    SbPlayer player,
+    uint64_t* out_decoded_video_frames,
+    bool* out_has_decoded_video_frames,
+    uint64_t* out_presented_video_frames,
+    bool* out_has_presented_video_frames,
+    uint8_t* out_presented_video_frames_accuracy) {
+#if BUILDFLAG(IS_ANDROID)
+  static const StarboardExtensionPlayerMetricsApi* const kPlayerMetricsApi =
+      []() -> const StarboardExtensionPlayerMetricsApi* {
+    const auto* api = static_cast<const StarboardExtensionPlayerMetricsApi*>(
+        SbSystemGetExtension(kStarboardExtensionPlayerMetricsName));
+    return ValidatePlayerMetricsApi(api) ? api : nullptr;
+  }();
+  return InvokePlayerMetricsApi(
+      kPlayerMetricsApi, player, out_decoded_video_frames,
+      out_has_decoded_video_frames, out_presented_video_frames,
+      out_has_presented_video_frames, out_presented_video_frames_accuracy);
+#else
+  ZeroVideoFrameMetricsOutputs(
+      out_decoded_video_frames, out_has_decoded_video_frames,
+      out_presented_video_frames, out_has_presented_video_frames,
+      out_presented_video_frames_accuracy);
+  return false;
+#endif  // BUILDFLAG(IS_ANDROID)
 }
 
 SbDecodeTarget DefaultSbPlayerInterface::GetCurrentFrame(SbPlayer player) {

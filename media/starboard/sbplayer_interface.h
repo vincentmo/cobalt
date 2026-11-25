@@ -32,6 +32,8 @@
 #include "starboard/tvos/shared/media/url_player.h"
 #endif  // BUILDFLAG(IS_IOS_TVOS)
 
+struct StarboardExtensionPlayerMetricsApi;
+
 namespace media {
 
 class MEDIA_EXPORT SbPlayerInterface {
@@ -72,6 +74,14 @@ class MEDIA_EXPORT SbPlayerInterface {
   virtual void SetVolume(SbPlayer player, double volume) = 0;
 
   virtual void GetInfo(SbPlayer player, SbPlayerInfo* out_player_info) = 0;
+
+  virtual bool GetVideoFrameMetrics(
+      SbPlayer player,
+      uint64_t* out_decoded_video_frames,
+      bool* out_has_decoded_video_frames,
+      uint64_t* out_presented_video_frames,
+      bool* out_has_presented_video_frames,
+      uint8_t* out_presented_video_frames_accuracy) = 0;
 
   virtual SbDecodeTarget GetCurrentFrame(SbPlayer player) = 0;
 
@@ -169,6 +179,31 @@ class MEDIA_EXPORT DefaultSbPlayerInterface final : public SbPlayerInterface {
   bool SetPlaybackRate(SbPlayer player, double playback_rate) override;
   void SetVolume(SbPlayer player, double volume) override;
   void GetInfo(SbPlayer player, SbPlayerInfo* out_player_info) override;
+  bool GetVideoFrameMetrics(
+      SbPlayer player,
+      uint64_t* out_decoded_video_frames,
+      bool* out_has_decoded_video_frames,
+      uint64_t* out_presented_video_frames,
+      bool* out_has_presented_video_frames,
+      uint8_t* out_presented_video_frames_accuracy) override;
+
+  // Validates a PlayerMetrics extension struct returned by
+  // SbSystemGetExtension.
+  static bool ValidatePlayerMetricsApi(
+      const StarboardExtensionPlayerMetricsApi* api);
+
+  // Invokes a validated PlayerMetrics extension, clamping any out-of-range
+  // accuracy (> kStarboardExtensionPresentedFramesAccuracyLowerBound) to
+  // Unknown and zeroing all non-null out-pointers whenever returning false.
+  static bool InvokePlayerMetricsApi(
+      const StarboardExtensionPlayerMetricsApi* api,
+      SbPlayer player,
+      uint64_t* out_decoded_video_frames,
+      bool* out_has_decoded_video_frames,
+      uint64_t* out_presented_video_frames,
+      bool* out_has_presented_video_frames,
+      uint8_t* out_presented_video_frames_accuracy);
+
   SbDecodeTarget GetCurrentFrame(SbPlayer player) override;
 
 #if BUILDFLAG(IS_IOS_TVOS)

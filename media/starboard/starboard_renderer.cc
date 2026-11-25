@@ -39,6 +39,7 @@
 #include "starboard/common/media.h"
 #include "starboard/common/player.h"
 #include "starboard/common/string.h"
+#include "starboard/extension/experimental/player_metrics.h"
 
 #if BUILDFLAG(IS_ANDROID)
 #include "media/base/android/android_overlay.h"
@@ -861,6 +862,11 @@ void StarboardRenderer::CreatePlayerBridge() {
   // Statistics are computed as deltas against the counters of the current
   // SbPlayerBridge, so reset the baseline whenever a new bridge is created.
   last_reported_statistics_ = {};
+  last_starboard_decoded_frames_ = 0;
+  last_starboard_presented_frames_ = 0;
+  reported_starboard_decoded_capable_ = false;
+  reported_starboard_presented_capable_ = false;
+  reported_starboard_presented_accuracy_ = 0;
 
 #if BUILDFLAG(IS_IOS_TVOS)
   if (IsUrlPlayer()) {
@@ -1138,10 +1144,55 @@ void StarboardRenderer::UpdateStatistics(
     last.total_video_frames_dropped = totals.total_video_frames_dropped;
   }
 
+  uint64_t sb_decoded = 0;
+  uint64_t sb_presented = 0;
+  bool has_sb_decoded = false;
+  bool has_sb_presented = false;
+  uint8_t sb_presented_accuracy = 0;
+  bool capability_latched = false;
+  if (player_bridge_ &&
+      player_bridge_->GetVideoFrameMetrics(&sb_decoded, &has_sb_decoded,
+                                           &sb_presented, &has_sb_presented,
+                                           &sb_presented_accuracy)) {
+    if (has_sb_decoded) {
+      statistics.has_starboard_decoded_video_frames = true;
+      capability_latched |= !reported_starboard_decoded_capable_;
+      reported_starboard_decoded_capable_ = true;
+      if (sb_decoded > last_starboard_decoded_frames_) {
+        statistics.starboard_decoded_video_frames =
+            sb_decoded - last_starboard_decoded_frames_;
+        last_starboard_decoded_frames_ = sb_decoded;
+      }
+    }
+    if (has_sb_presented) {
+      if (sb_presented_accuracy >
+          kStarboardExtensionPresentedFramesAccuracyLowerBound) {
+        sb_presented_accuracy =
+            kStarboardExtensionPresentedFramesAccuracyUnknown;
+      }
+      statistics.has_starboard_presented_video_frames = true;
+      statistics.starboard_presented_video_frames_accuracy =
+          sb_presented_accuracy;
+      capability_latched |= !reported_starboard_presented_capable_;
+      reported_starboard_presented_capable_ = true;
+      if (sb_presented_accuracy > reported_starboard_presented_accuracy_) {
+        capability_latched = true;
+        reported_starboard_presented_accuracy_ = sb_presented_accuracy;
+      }
+      if (sb_presented > last_starboard_presented_frames_) {
+        statistics.starboard_presented_video_frames =
+            sb_presented - last_starboard_presented_frames_;
+        last_starboard_presented_frames_ = sb_presented;
+      }
+    }
+  }
+
   if (statistics.audio_bytes_decoded > 0 ||
       statistics.video_bytes_decoded > 0 ||
       statistics.video_frames_decoded > 0 ||
-      statistics.video_frames_dropped > 0) {
+      statistics.video_frames_dropped > 0 ||
+      statistics.starboard_decoded_video_frames > 0 ||
+      statistics.starboard_presented_video_frames > 0 || capability_latched) {
     // TODO(b/375273093): Report final statistics at end of stream, and double
     // check whether we should change the reporting frequency.
     task_runner_->PostTask(

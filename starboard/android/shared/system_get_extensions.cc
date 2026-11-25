@@ -23,11 +23,13 @@
 #include "starboard/android/shared/graphics.h"
 #include "starboard/android/shared/platform_info.h"
 #include "starboard/android/shared/platform_service.h"
+#include "starboard/android/shared/player_metrics.h"
 #include "starboard/android/shared/player_settings.h"
 #include "starboard/android/shared/system_info_api.h"
 #include "starboard/common/string.h"
 #include "starboard/extension/configuration.h"
 #include "starboard/extension/experimental/experimental_features.h"
+#include "starboard/extension/experimental/player_metrics.h"
 #include "starboard/extension/features.h"
 #include "starboard/extension/graphics.h"
 #include "starboard/extension/media_session.h"
@@ -101,6 +103,9 @@ const void* SbSystemGetExtension(const char* name) {
   if (strcmp(name, kStarboardExtensionExperimentalFeaturesConfigurationName) ==
       0) {
     return starboard::GetExperimentalFeaturesConfigurationApi();
+  }
+  if (strcmp(name, kStarboardExtensionPlayerMetricsName) == 0) {
+    return starboard::GetPlayerMetricsApi();
   }
   if (strcmp(name, kStarboardExtensionPlayerSettingsName) == 0) {
     return starboard::GetPlayerSettingsApi();

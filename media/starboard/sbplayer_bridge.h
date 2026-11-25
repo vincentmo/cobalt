@@ -151,6 +151,11 @@ class SbPlayerBridge {
   void SetVolume(float volume);
   void SetPlaybackRate(double playback_rate);
   PlayerInfo GetInfo();
+  bool GetVideoFrameMetrics(uint64_t* out_decoded_video_frames,
+                            bool* out_has_decoded_video_frames,
+                            uint64_t* out_presented_video_frames,
+                            bool* out_has_presented_video_frames,
+                            uint8_t* out_presented_video_frames_accuracy);
   std::vector<SbMediaAudioConfiguration> GetAudioConfigurations();
 
 #if BUILDFLAG(IS_IOS_TVOS)
@@ -388,6 +393,12 @@ class SbPlayerBridge {
   base::TimeDelta preroll_timestamp_;
   uint64_t total_audio_bytes_decoded_ = 0;
   uint64_t total_video_bytes_decoded_ = 0;
+  uint64_t base_starboard_decoded_frames_ = 0;
+  uint64_t base_starboard_presented_frames_ = 0;
+  bool has_cached_starboard_metrics_ = false;
+  bool has_cached_starboard_decoded_ = false;
+  bool has_cached_starboard_presented_ = false;
+  uint8_t cached_starboard_presented_accuracy_ = 0;
 
   // Keep track of the output mode we are supposed to output to.
   SbPlayerOutputMode output_mode_;

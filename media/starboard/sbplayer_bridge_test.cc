@@ -36,6 +36,8 @@
 #include "media/base/test_helpers.h"
 #include "media/base/video_decoder_config.h"
 #include "media/starboard/mock_sbplayer_interface.h"
+#include "media/starboard/sbplayer_interface.h"
+#include "starboard/extension/experimental/player_metrics.h"
 #include "starboard/player.h"
 #include "testing/gmock/include/gmock/gmock.h"
 #include "testing/gtest/include/gtest/gtest.h"
@@ -409,6 +411,229 @@ TEST_F(SbPlayerBridgeStatisticsTest, FrameTotalsContinueAcrossSuspendResume) {
             kTotalFramesDecoded);
 }
 
+TEST_F(SbPlayerBridgeStatisticsTest,
+       StarboardFrameMetricsPersistMonotonicallyAcrossSuspendResume) {
+  SbPlayer first_player = CreateBridge();
+  SetVideoFramesDecoded(first_player, 5);
+  EXPECT_CALL(mock_sbplayer_interface_,
+              GetVideoFrameMetrics(first_player, _, _, _, _, _))
+      .WillRepeatedly(Invoke([](SbPlayer /*player*/, uint64_t* out_decoded,
+                                bool* out_has_decoded, uint64_t* out_presented,
+                                bool* out_has_presented,
+                                uint8_t* out_presented_accuracy) {
+        *out_decoded = 10;
+        *out_has_decoded = true;
+        *out_presented = 8;
+        *out_has_presented = true;
+        *out_presented_accuracy = 2;  // LowerBound
+        return true;
+      }));
+
+  uint64_t decoded = 0;
+  bool has_decoded = false;
+  uint64_t presented = 0;
+  bool has_presented = false;
+  uint8_t presented_accuracy = 0;
+  ASSERT_TRUE(bridge_->GetVideoFrameMetrics(&decoded, &has_decoded, &presented,
+                                            &has_presented,
+                                            &presented_accuracy));
+  EXPECT_TRUE(has_decoded);
+  EXPECT_EQ(decoded, 10u);
+  EXPECT_TRUE(has_presented);
+  EXPECT_EQ(presented, 8u);
+  EXPECT_EQ(presented_accuracy, 2u);
+
+  // Suspend snapshots live metrics and accuracy before destroying first_player.
+  bridge_->Suspend();
+  ASSERT_TRUE(bridge_->GetVideoFrameMetrics(&decoded, &has_decoded, &presented,
+                                            &has_presented,
+                                            &presented_accuracy));
+  EXPECT_TRUE(has_decoded);
+  EXPECT_EQ(decoded, 10u);
+  EXPECT_TRUE(has_presented);
+  EXPECT_EQ(presented, 8u);
+  EXPECT_EQ(presented_accuracy, 2u);
+
+  // Resume with a new SbPlayer that initially hasn't published capabilities yet
+  // must keep cached capability non-null and monotonic, then add live deltas
+  // and preserve the std::max accuracy latch (never upgrading LowerBound ->
+  // Exact).
+  SbPlayer second_player = reinterpret_cast<SbPlayer>(new MockSbPlayer());
+  EXPECT_CALL(mock_sbplayer_interface_, Create(_, _, _, _, _, _, _, _))
+      .WillOnce(Return(second_player));
+  bridge_->Resume(kSbWindowInvalid);
+
+  uint64_t live_decoded = 0;
+  bool live_has_decoded = false;
+  uint64_t live_presented = 0;
+  bool live_has_presented = false;
+  uint8_t live_presented_accuracy = 0;
+  EXPECT_CALL(mock_sbplayer_interface_,
+              GetVideoFrameMetrics(second_player, _, _, _, _, _))
+      .WillRepeatedly(Invoke([&](SbPlayer /*player*/, uint64_t* out_decoded,
+                                 bool* out_has_decoded, uint64_t* out_presented,
+                                 bool* out_has_presented,
+                                 uint8_t* out_presented_accuracy) {
+        *out_decoded = live_decoded;
+        *out_has_decoded = live_has_decoded;
+        *out_presented = live_presented;
+        *out_has_presented = live_has_presented;
+        *out_presented_accuracy = live_presented_accuracy;
+        return true;
+      }));
+
+  ASSERT_TRUE(bridge_->GetVideoFrameMetrics(&decoded, &has_decoded, &presented,
+                                            &has_presented,
+                                            &presented_accuracy));
+  EXPECT_TRUE(has_decoded);
+  EXPECT_EQ(decoded, 10u);
+  EXPECT_TRUE(has_presented);
+  EXPECT_EQ(presented, 8u);
+  EXPECT_EQ(presented_accuracy, 2u);
+
+  live_has_decoded = true;
+  live_decoded = 4;
+  live_has_presented = true;
+  live_presented = 3;
+  live_presented_accuracy = 1;  // Exact on resumed player must not downgrade 2.
+  ASSERT_TRUE(bridge_->GetVideoFrameMetrics(&decoded, &has_decoded, &presented,
+                                            &has_presented,
+                                            &presented_accuracy));
+  EXPECT_TRUE(has_decoded);
+  EXPECT_EQ(decoded, 14u);
+  EXPECT_TRUE(has_presented);
+  EXPECT_EQ(presented, 11u);
+  EXPECT_EQ(presented_accuracy, 2u);
+}
+
+TEST_F(SbPlayerBridgeStatisticsTest,
+       StarboardFrameMetricsStayUnavailableAcrossSuspendWhenUnsupported) {
+  SbPlayer first_player = CreateBridge();
+  SetVideoFramesDecoded(first_player, 5);
+  // Default MockSbPlayerInterface::GetVideoFrameMetrics returns false.
+  uint64_t decoded = 99;
+  bool has_decoded = true;
+  uint64_t presented = 99;
+  bool has_presented = true;
+  uint8_t presented_accuracy = 2;
+  EXPECT_FALSE(bridge_->GetVideoFrameMetrics(&decoded, &has_decoded, &presented,
+                                             &has_presented,
+                                             &presented_accuracy));
+  EXPECT_FALSE(has_decoded);
+  EXPECT_EQ(decoded, 0u);
+  EXPECT_FALSE(has_presented);
+  EXPECT_EQ(presented, 0u);
+  EXPECT_EQ(presented_accuracy, 0u);
+
+  bridge_->Suspend();
+  presented_accuracy = 1;
+  EXPECT_FALSE(bridge_->GetVideoFrameMetrics(&decoded, &has_decoded, &presented,
+                                             &has_presented,
+                                             &presented_accuracy));
+  EXPECT_FALSE(has_decoded);
+  EXPECT_FALSE(has_presented);
+  EXPECT_EQ(presented_accuracy, 0u);
+}
+
+TEST_F(SbPlayerBridgeStatisticsTest,
+       StarboardFrameMetricsNormalizeOutOfRangeAccuracy) {
+  SbPlayer first_player = CreateBridge();
+  SetVideoFramesDecoded(first_player, 5);
+
+  uint8_t raw_accuracy = 99;
+  EXPECT_CALL(mock_sbplayer_interface_,
+              GetVideoFrameMetrics(first_player, _, _, _, _, _))
+      .WillRepeatedly(Invoke([&](SbPlayer /*player*/, uint64_t* out_decoded,
+                                 bool* out_has_decoded, uint64_t* out_presented,
+                                 bool* out_has_presented,
+                                 uint8_t* out_presented_accuracy) {
+        *out_decoded = 4;
+        *out_has_decoded = true;
+        *out_presented = 3;
+        *out_has_presented = true;
+        *out_presented_accuracy = raw_accuracy;
+        return true;
+      }));
+
+  uint64_t decoded = 0;
+  bool has_decoded = false;
+  uint64_t presented = 0;
+  bool has_presented = false;
+  uint8_t presented_accuracy = 1;
+  ASSERT_TRUE(bridge_->GetVideoFrameMetrics(&decoded, &has_decoded, &presented,
+                                            &has_presented,
+                                            &presented_accuracy));
+  EXPECT_EQ(presented_accuracy, 0u);
+
+  // Suspend with out-of-range accuracy must normalize to Unknown (0) rather
+  // than caching 99.
+  bridge_->Suspend();
+  presented_accuracy = 1;
+  ASSERT_TRUE(bridge_->GetVideoFrameMetrics(&decoded, &has_decoded, &presented,
+                                            &has_presented,
+                                            &presented_accuracy));
+  EXPECT_EQ(presented_accuracy, 0u);
+
+  // Resume with valid Exact (1), then out-of-range (3) normalizes live accuracy
+  // to Unknown (0).
+  SbPlayer second_player = reinterpret_cast<SbPlayer>(new MockSbPlayer());
+  EXPECT_CALL(mock_sbplayer_interface_, Create(_, _, _, _, _, _, _, _))
+      .WillOnce(Return(second_player));
+  bridge_->Resume(kSbWindowInvalid);
+
+  uint8_t second_accuracy = 1;
+  EXPECT_CALL(mock_sbplayer_interface_,
+              GetVideoFrameMetrics(second_player, _, _, _, _, _))
+      .WillRepeatedly(Invoke([&](SbPlayer /*player*/, uint64_t* out_decoded,
+                                 bool* out_has_decoded, uint64_t* out_presented,
+                                 bool* out_has_presented,
+                                 uint8_t* out_presented_accuracy) {
+        *out_decoded = 2;
+        *out_has_decoded = true;
+        *out_presented = 2;
+        *out_has_presented = true;
+        *out_presented_accuracy = second_accuracy;
+        return true;
+      }));
+
+  ASSERT_TRUE(bridge_->GetVideoFrameMetrics(&decoded, &has_decoded, &presented,
+                                            &has_presented,
+                                            &presented_accuracy));
+  EXPECT_EQ(presented_accuracy, 1u);
+
+  second_accuracy = 3;
+  ASSERT_TRUE(bridge_->GetVideoFrameMetrics(&decoded, &has_decoded, &presented,
+                                            &has_presented,
+                                            &presented_accuracy));
+  EXPECT_EQ(presented_accuracy, 0u);
+
+  // Suspend after valid Exact (1) caches 1; resuming with out-of-range (99)
+  // normalizes live accuracy to 0 and preserves cached Exact (1).
+  second_accuracy = 1;
+  bridge_->Suspend();
+  SbPlayer third_player = reinterpret_cast<SbPlayer>(new MockSbPlayer());
+  EXPECT_CALL(mock_sbplayer_interface_, Create(_, _, _, _, _, _, _, _))
+      .WillOnce(Return(third_player));
+  bridge_->Resume(kSbWindowInvalid);
+  EXPECT_CALL(mock_sbplayer_interface_,
+              GetVideoFrameMetrics(third_player, _, _, _, _, _))
+      .WillRepeatedly(Invoke([](SbPlayer /*player*/, uint64_t* out_decoded,
+                                bool* out_has_decoded, uint64_t* out_presented,
+                                bool* out_has_presented,
+                                uint8_t* out_presented_accuracy) {
+        *out_decoded = 1;
+        *out_has_decoded = true;
+        *out_presented = 1;
+        *out_has_presented = true;
+        *out_presented_accuracy = 99;
+        return true;
+      }));
+  ASSERT_TRUE(bridge_->GetVideoFrameMetrics(&decoded, &has_decoded, &presented,
+                                            &has_presented,
+                                            &presented_accuracy));
+  EXPECT_EQ(presented_accuracy, 1u);
+}
+
 // Repeated kSbPlayerStateInitialized statuses for the same SbPlayer must only
 // record Cobalt.Media.LatencyTiming.SbPlayerCreateToInitialized once, in the
 // same variant as the SbPlayerCreate() call that created the player.
@@ -688,6 +913,160 @@ TEST(SbPlayerBridgeLatencyTest, DoesNotRecordDestroyForInvalidPlayer) {
       histogram_tester.GetTotalCountsForPrefix(kSbPlayerDestroyHistogramPrefix),
       testing::IsEmpty());
 }
+
+TEST(DefaultSbPlayerInterfaceTest, ValidatePlayerMetricsApi) {
+  auto dummy_fn = [](SbPlayer, uint64_t*, bool*, uint64_t*, bool*,
+                     uint8_t*) -> bool { return false; };
+
+  EXPECT_FALSE(DefaultSbPlayerInterface::ValidatePlayerMetricsApi(nullptr));
+
+  StarboardExtensionPlayerMetricsApi null_name_api = {nullptr, 1, dummy_fn};
+  EXPECT_FALSE(
+      DefaultSbPlayerInterface::ValidatePlayerMetricsApi(&null_name_api));
+
+  StarboardExtensionPlayerMetricsApi non_experimental_name_api = {
+      "dev.starboard.extension.PlayerMetrics", 1, dummy_fn};
+  EXPECT_FALSE(DefaultSbPlayerInterface::ValidatePlayerMetricsApi(
+      &non_experimental_name_api));
+
+  StarboardExtensionPlayerMetricsApi version_zero_api = {
+      kStarboardExtensionPlayerMetricsName, 0, dummy_fn};
+  EXPECT_FALSE(
+      DefaultSbPlayerInterface::ValidatePlayerMetricsApi(&version_zero_api));
+
+  StarboardExtensionPlayerMetricsApi null_fn_api = {
+      kStarboardExtensionPlayerMetricsName, 1, nullptr};
+  EXPECT_FALSE(
+      DefaultSbPlayerInterface::ValidatePlayerMetricsApi(&null_fn_api));
+
+  StarboardExtensionPlayerMetricsApi valid_api = {
+      kStarboardExtensionPlayerMetricsName, 1, dummy_fn};
+  EXPECT_TRUE(DefaultSbPlayerInterface::ValidatePlayerMetricsApi(&valid_api));
+}
+
+TEST(DefaultSbPlayerInterfaceTest,
+     InvokePlayerMetricsApiClampsOutOfRangeAccuracyAndZerosOnFalse) {
+  static uint8_t g_accuracy_to_return =
+      kStarboardExtensionPresentedFramesAccuracyUnknown;
+  static bool g_return_value = true;
+
+  auto fake_get_metrics = [](SbPlayer, uint64_t* out_decoded,
+                             bool* out_has_decoded, uint64_t* out_presented,
+                             bool* out_has_presented,
+                             uint8_t* out_accuracy) -> bool {
+    if (out_decoded) {
+      *out_decoded = 42;
+    }
+    if (out_has_decoded) {
+      *out_has_decoded = true;
+    }
+    if (out_presented) {
+      *out_presented = 40;
+    }
+    if (out_has_presented) {
+      *out_has_presented = true;
+    }
+    if (out_accuracy) {
+      *out_accuracy = g_accuracy_to_return;
+    }
+    return g_return_value;
+  };
+
+  StarboardExtensionPlayerMetricsApi api = {
+      kStarboardExtensionPlayerMetricsName, 1, fake_get_metrics};
+
+  uint64_t decoded = 0;
+  bool has_decoded = false;
+  uint64_t presented = 0;
+  bool has_presented = false;
+  uint8_t accuracy = 0;
+
+  // Out-of-range accuracy values (> 2) are clamped to Unknown (0) at the
+  // Starboard boundary.
+  g_return_value = true;
+  for (uint8_t bad_accuracy : {uint8_t{3}, uint8_t{99}, uint8_t{255}}) {
+    g_accuracy_to_return = bad_accuracy;
+    ASSERT_TRUE(DefaultSbPlayerInterface::InvokePlayerMetricsApi(
+        &api, kSbPlayerInvalid, &decoded, &has_decoded, &presented,
+        &has_presented, &accuracy));
+    EXPECT_EQ(decoded, 42u);
+    EXPECT_TRUE(has_decoded);
+    EXPECT_EQ(presented, 40u);
+    EXPECT_TRUE(has_presented);
+    EXPECT_EQ(accuracy, kStarboardExtensionPresentedFramesAccuracyUnknown);
+  }
+
+  // Valid accuracy values (0, 1, 2) pass through unchanged.
+  for (uint8_t valid_accuracy :
+       {uint8_t{kStarboardExtensionPresentedFramesAccuracyUnknown},
+        uint8_t{kStarboardExtensionPresentedFramesAccuracyExact},
+        uint8_t{kStarboardExtensionPresentedFramesAccuracyLowerBound}}) {
+    g_accuracy_to_return = valid_accuracy;
+    ASSERT_TRUE(DefaultSbPlayerInterface::InvokePlayerMetricsApi(
+        &api, kSbPlayerInvalid, &decoded, &has_decoded, &presented,
+        &has_presented, &accuracy));
+    EXPECT_EQ(accuracy, valid_accuracy);
+  }
+
+  // Returning false (even if the callee wrote non-zero outputs) or null api
+  // must zero all non-null out-pointers.
+  g_return_value = false;
+  g_accuracy_to_return = 99;
+  EXPECT_FALSE(DefaultSbPlayerInterface::InvokePlayerMetricsApi(
+      &api, kSbPlayerInvalid, &decoded, &has_decoded, &presented,
+      &has_presented, &accuracy));
+  EXPECT_EQ(decoded, 0u);
+  EXPECT_FALSE(has_decoded);
+  EXPECT_EQ(presented, 0u);
+  EXPECT_FALSE(has_presented);
+  EXPECT_EQ(accuracy, kStarboardExtensionPresentedFramesAccuracyUnknown);
+
+  decoded = 7;
+  has_decoded = true;
+  presented = 8;
+  has_presented = true;
+  accuracy = kStarboardExtensionPresentedFramesAccuracyLowerBound;
+  EXPECT_FALSE(DefaultSbPlayerInterface::InvokePlayerMetricsApi(
+      nullptr, kSbPlayerInvalid, &decoded, nullptr, &presented, &has_presented,
+      &accuracy));
+  EXPECT_EQ(decoded, 0u);
+  EXPECT_EQ(presented, 0u);
+  EXPECT_FALSE(has_presented);
+  EXPECT_EQ(accuracy, kStarboardExtensionPresentedFramesAccuracyUnknown);
+}
+
+#if !BUILDFLAG(IS_ANDROID)
+TEST(DefaultSbPlayerInterfaceTest,
+     GetVideoFrameMetricsReturnsFalseAndZerosOutputsOffAndroid) {
+  DefaultSbPlayerInterface interface;
+  uint64_t decoded = 111;
+  bool has_decoded = true;
+  uint64_t presented = 222;
+  bool has_presented = true;
+  uint8_t accuracy = kStarboardExtensionPresentedFramesAccuracyLowerBound;
+
+  EXPECT_FALSE(interface.GetVideoFrameMetrics(
+      kSbPlayerInvalid, &decoded, &has_decoded, &presented, &has_presented,
+      &accuracy));
+  EXPECT_EQ(decoded, 0u);
+  EXPECT_FALSE(has_decoded);
+  EXPECT_EQ(presented, 0u);
+  EXPECT_FALSE(has_presented);
+  EXPECT_EQ(accuracy, kStarboardExtensionPresentedFramesAccuracyUnknown);
+
+  // Partial null out-pointers must not crash and remaining non-null pointers
+  // must still be zeroed.
+  decoded = 333;
+  has_presented = true;
+  accuracy = kStarboardExtensionPresentedFramesAccuracyExact;
+  EXPECT_FALSE(interface.GetVideoFrameMetrics(kSbPlayerInvalid, &decoded,
+                                              nullptr, nullptr, &has_presented,
+                                              &accuracy));
+  EXPECT_EQ(decoded, 0u);
+  EXPECT_FALSE(has_presented);
+  EXPECT_EQ(accuracy, kStarboardExtensionPresentedFramesAccuracyUnknown);
+}
+#endif  // !BUILDFLAG(IS_ANDROID)
 
 }  // namespace
 
