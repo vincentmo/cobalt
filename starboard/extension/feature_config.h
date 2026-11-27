@@ -124,6 +124,12 @@ STARBOARD_FEATURE(kEnableAv1StartupOptimization,
 // Enables the ExoPlayer-based SbPlayer for playback.
 STARBOARD_FEATURE(kEnableExoPlayer, "EnableExoPlayer", false)
 
+// Enables OnFrameRenderedListener delta counting on non-tunneled pre-API-34
+// punch-out video playbacks on a dedicated background HandlerThread.
+STARBOARD_FEATURE(kEnableFrameRenderedCounterPreApi34,
+                  "EnableFrameRenderedCounterPreApi34",
+                  false)
+
 // Enables native PlayerMetrics decoded and presented video frame counters.
 STARBOARD_FEATURE(kEnablePlayerMetricsFrameCounters,
                   "EnablePlayerMetricsFrameCounters",

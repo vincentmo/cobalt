@@ -93,7 +93,72 @@ void OnErrorCallback(AMediaCodec* codec,
   bridge->OnError(error, action_code, detail);
 }
 
+bool g_has_set_on_frame_rendered_override = false;
+NdkMediaCodec::SetOnFrameRenderedCallbackFn g_set_on_frame_rendered_override =
+    nullptr;
+
+NdkMediaCodec::SetOnFrameRenderedCallbackFn GetSetOnFrameRenderedCallbackFn() {
+  if (g_has_set_on_frame_rendered_override) {
+    return g_set_on_frame_rendered_override;
+  }
+  return AMediaCodec_setOnFrameRenderedCallback;
+}
+
 }  // namespace
+
+NdkMediaCodec::ScopedSetOnFrameRenderedCallbackOverrideForTesting::
+    ScopedSetOnFrameRenderedCallbackOverrideForTesting(
+        SetOnFrameRenderedCallbackFn fn)
+    : previous_active_(g_has_set_on_frame_rendered_override),
+      previous_fn_(g_set_on_frame_rendered_override) {
+  g_has_set_on_frame_rendered_override = true;
+  g_set_on_frame_rendered_override = fn;
+}
+
+NdkMediaCodec::ScopedSetOnFrameRenderedCallbackOverrideForTesting::
+    ~ScopedSetOnFrameRenderedCallbackOverrideForTesting() {
+  g_has_set_on_frame_rendered_override = previous_active_;
+  g_set_on_frame_rendered_override = previous_fn_;
+}
+
+// static
+bool NdkMediaCodec::RegisterFrameRenderedCallback(
+    AMediaCodec* codec,
+    void* userdata,
+    bool enable_frame_renderer_listener,
+    bool require_frame_rendered_callback,
+    SetOnFrameRenderedCallbackFn register_fn,
+    bool* out_callback_enabled) {
+  SB_CHECK(out_callback_enabled);
+  *out_callback_enabled = false;
+
+  const bool should_register_frame_rendered_callback =
+      enable_frame_renderer_listener || require_frame_rendered_callback;
+  if (should_register_frame_rendered_callback && register_fn) {
+    media_status_t status =
+        register_fn(codec, OnFrameRenderedCallback, userdata);
+    if (status == AMEDIA_OK) {
+      *out_callback_enabled = true;
+      SB_LOG(INFO) << "AMediaCodec_setOnFrameRenderedCallback successfully "
+                      "registered.";
+    } else {
+      SB_LOG(WARNING) << "AMediaCodec_setOnFrameRenderedCallback failed with "
+                         "status "
+                      << status;
+    }
+  } else if (should_register_frame_rendered_callback) {
+    SB_LOG(WARNING) << "AMediaCodec_setOnFrameRenderedCallback fn not "
+                       "found in libmediandk.so.";
+  }
+
+  if (require_frame_rendered_callback && !*out_callback_enabled) {
+    SB_LOG(WARNING) << "AMediaCodec_setOnFrameRenderedCallback is required "
+                       "but could not be registered; falling back to Java "
+                       "MediaCodec.";
+    return false;
+  }
+  return true;
+}
 
 std::unique_ptr<NdkMediaCodec> NdkMediaCodec::Create(
     SbMediaVideoCodec video_codec,
@@ -106,6 +171,7 @@ std::unique_ptr<NdkMediaCodec> NdkMediaCodec::Create(
     const jni_zero::JavaRef<jobject>& j_media_crypto,
     const SbMediaColorMetadata* color_metadata,
     bool enable_frame_renderer_listener,
+    bool require_frame_rendered_callback,
     bool require_secured_decoder,
     bool require_software_codec,
     int max_video_input_size,
@@ -114,6 +180,13 @@ std::unique_ptr<NdkMediaCodec> NdkMediaCodec::Create(
   if (!mime) {
     SB_LOG(ERROR) << "Unsupported video codec: "
                   << GetMediaVideoCodecName(video_codec);
+    return nullptr;
+  }
+  const SetOnFrameRenderedCallbackFn set_on_frame_rendered_callback =
+      GetSetOnFrameRenderedCallbackFn();
+  if (require_frame_rendered_callback && !set_on_frame_rendered_callback) {
+    SB_LOG(WARNING) << "AMediaCodec_setOnFrameRenderedCallback is required "
+                       "but not found in libmediandk.so.";
     return nullptr;
   }
   JNIEnv* env = jni_zero::AttachCurrentThread();
@@ -167,6 +240,18 @@ std::unique_ptr<NdkMediaCodec> NdkMediaCodec::Create(
   auto bridge = std::make_unique<NdkMediaCodec>(PassKey<NdkMediaCodec>(),
                                                 handler, codec, fps);
 
+  // Per media/NdkMediaCodec.h, AMediaCodec_setOnFrameRenderedCallback may be
+  // called in any codec state. Register (and reject if required) strictly
+  // before AMediaCodec_setAsyncNotifyCallback and AMediaCodec_start so a
+  // failed registration cannot emit async buffer callbacks into
+  // MediaCodecDecoder before falling back to Java MediaCodecBridge.
+  if (!RegisterFrameRenderedCallback(
+          codec, bridge.get(), enable_frame_renderer_listener,
+          require_frame_rendered_callback, set_on_frame_rendered_callback,
+          &bridge->is_frame_rendered_callback_enabled_)) {
+    return nullptr;
+  }
+
   AMediaCodecOnAsyncNotifyCallback callbacks = {
       OnInputBufferAvailableCallback,
       OnOutputBufferAvailableCallback,
@@ -179,30 +264,14 @@ std::unique_ptr<NdkMediaCodec> NdkMediaCodec::Create(
                   << status;
     return nullptr;
   }
+  bridge->has_async_notify_callback_ = true;
 
   status = AMediaCodec_start(codec);
   if (status != AMEDIA_OK) {
     SB_LOG(ERROR) << "AMediaCodec_start failed with status " << status;
     return nullptr;
   }
-
-  if (enable_frame_renderer_listener &&
-      AMediaCodec_setOnFrameRenderedCallback) {
-    status = AMediaCodec_setOnFrameRenderedCallback(
-        codec, OnFrameRenderedCallback, bridge.get());
-    if (status == AMEDIA_OK) {
-      bridge->is_frame_rendered_callback_enabled_ = true;
-      SB_LOG(INFO) << "AMediaCodec_setOnFrameRenderedCallback successfully "
-                      "registered.";
-    } else {
-      SB_LOG(WARNING) << "AMediaCodec_setOnFrameRenderedCallback failed with "
-                         "status "
-                      << status;
-    }
-  } else if (enable_frame_renderer_listener) {
-    SB_LOG(WARNING) << "AMediaCodec_setOnFrameRenderedCallback fn not "
-                       "found in libmediandk.so.";
-  }
+  bridge->is_started_ = true;
 
   if (query_canonical_name) {
     char* raw_name = nullptr;
@@ -237,13 +306,20 @@ NdkMediaCodec::~NdkMediaCodec() {
   // Clear callbacks before teardown to prevent use-after-free races.
   // In-flight background callbacks can outlive AMediaCodec_delete,
   // risking a crash if they attempt to access a partially destroyed `this`.
-  AMediaCodec_setAsyncNotifyCallback(codec_, /*callback=*/{},
-                                     /*userdata=*/nullptr);
-  if (is_frame_rendered_callback_enabled_) {
-    AMediaCodec_setOnFrameRenderedCallback(codec_, /*callback=*/nullptr,
-                                           /*userdata=*/nullptr);
+  if (has_async_notify_callback_) {
+    AMediaCodec_setAsyncNotifyCallback(codec_, /*callback=*/{},
+                                       /*userdata=*/nullptr);
   }
-  AMediaCodec_stop(codec_);
+  if (is_frame_rendered_callback_enabled_) {
+    if (const SetOnFrameRenderedCallbackFn set_on_frame_rendered_callback =
+            GetSetOnFrameRenderedCallbackFn()) {
+      set_on_frame_rendered_callback(codec_, /*callback=*/nullptr,
+                                     /*userdata=*/nullptr);
+    }
+  }
+  if (is_started_) {
+    AMediaCodec_stop(codec_);
+  }
   AMediaCodec_delete(codec_);
 }
 

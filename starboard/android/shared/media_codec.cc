@@ -30,9 +30,10 @@
 #include "starboard/common/string.h"
 
 namespace starboard {
-namespace {
 
-bool CanUseNdkMediaCodec(
+// static
+bool DefaultMediaCodecFactory::CanUseNdkMediaCodec(
+    int api_level,
     const MediaCodec::VideoPlatformOptions& platform_options,
     const jni_zero::JavaRef<jobject>& j_media_crypto,
     const SbMediaColorMetadata* color_metadata) {
@@ -55,13 +56,19 @@ bool CanUseNdkMediaCodec(
     return false;
   }
   // NDK AMediaCodec requires API level >= 28.
-  if (android_get_device_api_level() < 28) {
+  if (api_level < 28) {
+    return false;
+  }
+  // AMediaCodec_setOnFrameRenderedCallback requires API level >= 33.
+  // Skip NDK on API < 33 when counter-only presented-frame tracking is enabled
+  // so playbacks stay on MediaCodecBridge and cannot lose callbacks across
+  // seek/codec re-creation.
+  if (platform_options.enable_frame_rendered_counter_only && api_level < 33) {
     return false;
   }
 
   return true;
 }
-}  // namespace
 
 std::unique_ptr<MediaCodec> DefaultMediaCodecFactory::CreateAudioMediaCodec(
     const AudioStreamInfo& audio_stream_info,
@@ -122,11 +129,17 @@ DefaultMediaCodecFactory::CreateVideoMediaCodec(
                      mime, ToString(!!j_media_crypto).data()));
   }
 
-  if (CanUseNdkMediaCodec(platform_options, j_media_crypto, color_metadata)) {
+  if (CanUseNdkMediaCodec(android_get_device_api_level(), platform_options,
+                          j_media_crypto, color_metadata)) {
+    const bool enable_frame_renderer_listener =
+        platform_options.enable_frame_renderer_listener ||
+        platform_options.enable_frame_rendered_counter_only;
+    const bool require_frame_rendered_callback =
+        platform_options.enable_frame_rendered_counter_only;
     auto ndk_bridge = NdkMediaCodec::Create(
         video_codec, decoder_name, frame_size_hint, fps, max_frame_size,
         handler, j_surface, j_media_crypto, color_metadata,
-        platform_options.enable_frame_renderer_listener,
+        enable_frame_renderer_listener, require_frame_rendered_callback,
         platform_options.require_secured_decoder,
         platform_options.require_software_codec,
         platform_options.max_input_size, platform_options.query_canonical_name);
@@ -193,6 +206,8 @@ std::ostream& operator<<(std::ostream& os,
             << ToString(options.skip_video_frames_over_60_fps)
             << ", enable_frame_renderer_listener="
             << ToString(options.enable_frame_renderer_listener)
+            << ", enable_frame_rendered_counter_only="
+            << ToString(options.enable_frame_rendered_counter_only)
             << ", require_secured_decoder="
             << ToString(options.require_secured_decoder)
             << ", require_software_codec="

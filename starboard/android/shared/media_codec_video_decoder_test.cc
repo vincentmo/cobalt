@@ -35,6 +35,8 @@
 #include "base/android/jni_string.h"
 #include "starboard/android/shared/fake_media_codec.h"
 #include "starboard/android/shared/media_capabilities_cache.h"
+#include "starboard/android/shared/media_codec.h"
+#include "starboard/android/shared/ndk_media_codec.h"
 #include "starboard/android/shared/video_window.h"
 #include "starboard/common/ref_counted.h"
 #include "starboard/decode_target.h"
@@ -2591,6 +2593,7 @@ TEST_F(MediaCodecVideoDecoderTest,
   }
 
   fake_codec->SimulateFrameRendered(10000);
+  fake_codec->SimulateFramesPresented(5);
   EXPECT_EQ(fake_codec->is_frame_rendered_callback_enabled_calls(), 0u);
   EXPECT_EQ(fake_codec->get_canonical_name_calls(), 0u);
   EXPECT_FALSE(error_called_);
@@ -2672,6 +2675,372 @@ TEST_F(MediaCodecVideoDecoderTest,
 
   EXPECT_FALSE(features::FeatureList::IsEnabled(
       features::kEnablePlayerMetricsFrameCounters));
+}
+
+TEST_F(MediaCodecVideoDecoderTest,
+       PlayerMetricsPreApi34FeatureFlagDefaultsOffAndToggles) {
+  EXPECT_STREQ(features::kEnableFrameRenderedCounterPreApi34.name,
+               "EnableFrameRenderedCounterPreApi34");
+  EXPECT_FALSE(features::kEnableFrameRenderedCounterPreApi34.is_enabled);
+  EXPECT_FALSE(features::FeatureList::IsEnabled(
+      features::kEnableFrameRenderedCounterPreApi34));
+
+  {
+    features::ScopedFeatureList scoped_feature_list;
+    scoped_feature_list.InitAndEnableFeature(
+        features::kEnableFrameRenderedCounterPreApi34);
+    EXPECT_TRUE(features::FeatureList::IsEnabled(
+        features::kEnableFrameRenderedCounterPreApi34));
+    // Master flag remains false unless explicitly enabled.
+    EXPECT_FALSE(features::FeatureList::IsEnabled(
+        features::kEnablePlayerMetricsFrameCounters));
+  }
+
+  EXPECT_FALSE(features::FeatureList::IsEnabled(
+      features::kEnableFrameRenderedCounterPreApi34));
+}
+
+TEST_F(MediaCodecVideoDecoderTest,
+       PlayerMetricsPreApi34CounterFlagEnablesFramesPresentedDeltaPush) {
+  PlayerMetricsState metrics_state;
+  auto factory = std::make_unique<FakeMediaCodecFactory>();
+  factory->set_canonical_name_override("OMX.amlogic.vp9.decoder.awesome2");
+  fake_factory_ = factory.get();
+
+  MediaCodecVideoDecoder::StreamConfig stream_config;
+  stream_config.video_stream_info = kDefaultVideoStreamInfo;
+  stream_config.drm_system = kSbDrmSystemInvalid;
+  stream_config.output_mode = kSbPlayerOutputModePunchOut;
+  stream_config.decode_target_graphics_context_provider =
+      &fake_graphics_context_provider_;
+  stream_config.surface_view = dummy_surface_.obj();
+  stream_config.metrics_state = &metrics_state;
+
+  MediaCodecVideoDecoder::PipelineConfig pipeline_config;
+  pipeline_config.enable_frame_rendered_counter_pre_api34 = true;
+
+  auto result = MediaCodecVideoDecoder::CreateForTesting(
+      std::move(factory), /*video_surface=*/nullptr, &job_queue_, stream_config,
+      MediaCodecVideoDecoder::TunnelModeConfig{}, pipeline_config,
+      MediaCodecVideoDecoder::PlatformOptions{});
+  ASSERT_TRUE(result);
+  decoder_ = std::move(result.value());
+
+  FakeMediaCodec* fake_codec = GetFakeVideoCodec();
+  ASSERT_NE(fake_codec, nullptr);
+  auto options = fake_factory_->last_video_platform_options();
+  ASSERT_TRUE(options.has_value());
+  EXPECT_EQ(options->enable_frame_rendered_counter_only,
+            !options->enable_frame_renderer_listener);
+
+  // Batch delta push from pre-API-34 CobaltFrameRendered thread accumulates
+  // monotonically in PlayerMetricsState, and OMX canonical name classifies as
+  // LowerBound on pre-API-34 (Exact on API 34+).
+  fake_codec->SimulateFramesPresented(1);
+  fake_codec->SimulateFramesPresented(14);
+  fake_codec->SimulateFramesPresented(6);
+
+  uint64_t decoded = 0;
+  bool has_decoded = false;
+  uint64_t presented = 0;
+  bool has_presented = false;
+  uint8_t presented_accuracy = 99;
+  metrics_state.Read(&decoded, &has_decoded, &presented, &has_presented,
+                     &presented_accuracy);
+  EXPECT_TRUE(has_decoded);
+  EXPECT_TRUE(has_presented);
+  EXPECT_EQ(presented, 21u);
+  EXPECT_EQ(presented_accuracy,
+            android_get_device_api_level() >= 34
+                ? kStarboardExtensionPresentedFramesAccuracyExact
+                : kStarboardExtensionPresentedFramesAccuracyLowerBound);
+}
+
+TEST_F(MediaCodecVideoDecoderTest,
+       PlayerMetricsPreApi34FlagOffLeavesCounterOnlyDisabled) {
+  PlayerMetricsState metrics_state;
+  auto factory = std::make_unique<FakeMediaCodecFactory>();
+  factory->set_canonical_name_override("OMX.amlogic.vp9.decoder.awesome2");
+  fake_factory_ = factory.get();
+
+  MediaCodecVideoDecoder::StreamConfig stream_config;
+  stream_config.video_stream_info = kDefaultVideoStreamInfo;
+  stream_config.drm_system = kSbDrmSystemInvalid;
+  stream_config.output_mode = kSbPlayerOutputModePunchOut;
+  stream_config.decode_target_graphics_context_provider =
+      &fake_graphics_context_provider_;
+  stream_config.surface_view = dummy_surface_.obj();
+  stream_config.metrics_state = &metrics_state;
+
+  MediaCodecVideoDecoder::PipelineConfig pipeline_config;
+  pipeline_config.enable_frame_rendered_counter_pre_api34 = false;
+
+  auto result = MediaCodecVideoDecoder::CreateForTesting(
+      std::move(factory), /*video_surface=*/nullptr, &job_queue_, stream_config,
+      MediaCodecVideoDecoder::TunnelModeConfig{}, pipeline_config,
+      MediaCodecVideoDecoder::PlatformOptions{});
+  ASSERT_TRUE(result);
+  decoder_ = std::move(result.value());
+
+  auto options = fake_factory_->last_video_platform_options();
+  ASSERT_TRUE(options.has_value());
+  EXPECT_FALSE(options->enable_frame_rendered_counter_only);
+
+  if (android_get_device_api_level() < 34) {
+    uint64_t decoded = 0;
+    bool has_decoded = false;
+    uint64_t presented = 0;
+    bool has_presented = false;
+    uint8_t presented_accuracy = 99;
+    metrics_state.Read(&decoded, &has_decoded, &presented, &has_presented,
+                       &presented_accuracy);
+    EXPECT_TRUE(has_decoded);
+    EXPECT_FALSE(has_presented);
+    EXPECT_EQ(presented, 0u);
+    EXPECT_EQ(presented_accuracy,
+              kStarboardExtensionPresentedFramesAccuracyUnknown);
+  }
+}
+
+TEST_F(MediaCodecVideoDecoderTest,
+       PlayerMetricsPreApi34NullMetricsStateDisablesCounterOnly) {
+  auto factory = std::make_unique<FakeMediaCodecFactory>();
+  factory->set_canonical_name_override("OMX.amlogic.vp9.decoder.awesome2");
+  fake_factory_ = factory.get();
+
+  MediaCodecVideoDecoder::StreamConfig stream_config;
+  stream_config.video_stream_info = kDefaultVideoStreamInfo;
+  stream_config.drm_system = kSbDrmSystemInvalid;
+  stream_config.output_mode = kSbPlayerOutputModePunchOut;
+  stream_config.decode_target_graphics_context_provider =
+      &fake_graphics_context_provider_;
+  stream_config.surface_view = dummy_surface_.obj();
+  stream_config.metrics_state = nullptr;
+
+  MediaCodecVideoDecoder::PipelineConfig pipeline_config;
+  pipeline_config.enable_frame_rendered_counter_pre_api34 = true;
+
+  auto result = MediaCodecVideoDecoder::CreateForTesting(
+      std::move(factory), /*video_surface=*/nullptr, &job_queue_, stream_config,
+      MediaCodecVideoDecoder::TunnelModeConfig{}, pipeline_config,
+      MediaCodecVideoDecoder::PlatformOptions{});
+  ASSERT_TRUE(result);
+  decoder_ = std::move(result.value());
+
+  auto options = fake_factory_->last_video_platform_options();
+  ASSERT_TRUE(options.has_value());
+  EXPECT_FALSE(options->enable_frame_rendered_counter_only);
+  EXPECT_FALSE(options->query_canonical_name);
+}
+
+TEST_F(MediaCodecVideoDecoderTest,
+       PlayerMetricsCanUseNdkMediaCodecSkipsPreApi33WhenCounterOnlyEnabled) {
+  jni_zero::ScopedJavaLocalRef<jobject> null_crypto;
+  MediaCodec::VideoPlatformOptions options;
+  options.enable_ndk_video = true;
+
+  // Without counter-only tracking, NDK is eligible on API >= 28.
+  options.enable_frame_rendered_counter_only = false;
+  EXPECT_FALSE(DefaultMediaCodecFactory::CanUseNdkMediaCodec(
+      27, options, null_crypto, /*color_metadata=*/nullptr));
+  EXPECT_TRUE(DefaultMediaCodecFactory::CanUseNdkMediaCodec(
+      28, options, null_crypto, /*color_metadata=*/nullptr));
+  EXPECT_TRUE(DefaultMediaCodecFactory::CanUseNdkMediaCodec(
+      30, options, null_crypto, /*color_metadata=*/nullptr));
+  EXPECT_TRUE(DefaultMediaCodecFactory::CanUseNdkMediaCodec(
+      32, options, null_crypto, /*color_metadata=*/nullptr));
+  EXPECT_TRUE(DefaultMediaCodecFactory::CanUseNdkMediaCodec(
+      33, options, null_crypto, /*color_metadata=*/nullptr));
+  EXPECT_TRUE(DefaultMediaCodecFactory::CanUseNdkMediaCodec(
+      34, options, null_crypto, /*color_metadata=*/nullptr));
+
+  // With counter-only tracking enabled, NDK is skipped on API < 33 (where
+  // AMediaCodec_setOnFrameRenderedCallback does not exist) and allowed on
+  // API >= 33.
+  options.enable_frame_rendered_counter_only = true;
+  EXPECT_FALSE(DefaultMediaCodecFactory::CanUseNdkMediaCodec(
+      28, options, null_crypto, /*color_metadata=*/nullptr));
+  EXPECT_FALSE(DefaultMediaCodecFactory::CanUseNdkMediaCodec(
+      30, options, null_crypto, /*color_metadata=*/nullptr));
+  EXPECT_FALSE(DefaultMediaCodecFactory::CanUseNdkMediaCodec(
+      32, options, null_crypto, /*color_metadata=*/nullptr));
+  EXPECT_TRUE(DefaultMediaCodecFactory::CanUseNdkMediaCodec(
+      33, options, null_crypto, /*color_metadata=*/nullptr));
+  EXPECT_TRUE(DefaultMediaCodecFactory::CanUseNdkMediaCodec(
+      34, options, null_crypto, /*color_metadata=*/nullptr));
+
+  // Tunnel mode and HDR color metadata continue to reject NDK on all APIs.
+  MediaCodec::VideoPlatformOptions tunnel_options = options;
+  tunnel_options.tunnel_mode_audio_session_id = 42;
+  EXPECT_FALSE(DefaultMediaCodecFactory::CanUseNdkMediaCodec(
+      33, tunnel_options, null_crypto, /*color_metadata=*/nullptr));
+  EXPECT_FALSE(DefaultMediaCodecFactory::CanUseNdkMediaCodec(
+      34, tunnel_options, null_crypto, /*color_metadata=*/nullptr));
+
+  SbMediaColorMetadata hdr_metadata = kHdrVideoStreamInfo.color_metadata;
+  EXPECT_FALSE(DefaultMediaCodecFactory::CanUseNdkMediaCodec(
+      33, options, null_crypto, &hdr_metadata));
+}
+
+TEST_F(MediaCodecVideoDecoderTest,
+       PlayerMetricsNdkRequireFrameRenderedCallbackFallback) {
+  static int g_register_calls = 0;
+  static AMediaCodec* g_last_codec = nullptr;
+  static AMediaCodecOnFrameRendered g_last_cb = nullptr;
+  static void* g_last_userdata = nullptr;
+  static media_status_t g_next_status = AMEDIA_OK;
+
+  auto fake_register_fn = [](AMediaCodec* codec, AMediaCodecOnFrameRendered cb,
+                             void* userdata) -> media_status_t {
+    ++g_register_calls;
+    g_last_codec = codec;
+    g_last_cb = cb;
+    g_last_userdata = userdata;
+    return g_next_status;
+  };
+
+  int dummy_userdata = 0;
+  auto* dummy_codec = reinterpret_cast<AMediaCodec*>(0x1234);
+  bool enabled = true;
+
+  // 1. Required callback with missing weak symbol (nullptr) -> reject.
+  EXPECT_FALSE(NdkMediaCodec::RegisterFrameRenderedCallback(
+      dummy_codec, &dummy_userdata,
+      /*enable_frame_renderer_listener=*/true,
+      /*require_frame_rendered_callback=*/true,
+      /*register_fn=*/nullptr, &enabled));
+  EXPECT_FALSE(enabled);
+
+  // 2. Required callback with registration failure (!= AMEDIA_OK) -> reject.
+  g_register_calls = 0;
+  g_last_codec = nullptr;
+  g_last_cb = nullptr;
+  g_last_userdata = nullptr;
+  g_next_status = AMEDIA_ERROR_UNSUPPORTED;
+  EXPECT_FALSE(NdkMediaCodec::RegisterFrameRenderedCallback(
+      dummy_codec, &dummy_userdata,
+      /*enable_frame_renderer_listener=*/true,
+      /*require_frame_rendered_callback=*/true, fake_register_fn, &enabled));
+  EXPECT_FALSE(enabled);
+  EXPECT_EQ(g_register_calls, 1);
+  EXPECT_EQ(g_last_codec, dummy_codec);
+  EXPECT_NE(g_last_cb, nullptr);
+  EXPECT_EQ(g_last_userdata, &dummy_userdata);
+
+  // 3. Required callback with AMEDIA_OK -> accept and enable.
+  g_register_calls = 0;
+  g_next_status = AMEDIA_OK;
+  EXPECT_TRUE(NdkMediaCodec::RegisterFrameRenderedCallback(
+      dummy_codec, &dummy_userdata,
+      /*enable_frame_renderer_listener=*/true,
+      /*require_frame_rendered_callback=*/true, fake_register_fn, &enabled));
+  EXPECT_TRUE(enabled);
+  EXPECT_EQ(g_register_calls, 1);
+
+  // 4. Non-required callback (API 34+ path) with failed registration or missing
+  // symbol -> accept with enabled=false (preserves existing behavior).
+  g_register_calls = 0;
+  g_next_status = AMEDIA_ERROR_UNSUPPORTED;
+  EXPECT_TRUE(NdkMediaCodec::RegisterFrameRenderedCallback(
+      dummy_codec, &dummy_userdata,
+      /*enable_frame_renderer_listener=*/true,
+      /*require_frame_rendered_callback=*/false, fake_register_fn, &enabled));
+  EXPECT_FALSE(enabled);
+  EXPECT_EQ(g_register_calls, 1);
+
+  EXPECT_TRUE(NdkMediaCodec::RegisterFrameRenderedCallback(
+      dummy_codec, &dummy_userdata,
+      /*enable_frame_renderer_listener=*/true,
+      /*require_frame_rendered_callback=*/false,
+      /*register_fn=*/nullptr, &enabled));
+  EXPECT_FALSE(enabled);
+
+  // 5. Disabled callback -> accept without invoking register_fn.
+  g_register_calls = 0;
+  EXPECT_TRUE(NdkMediaCodec::RegisterFrameRenderedCallback(
+      dummy_codec, &dummy_userdata,
+      /*enable_frame_renderer_listener=*/false,
+      /*require_frame_rendered_callback=*/false, fake_register_fn, &enabled));
+  EXPECT_FALSE(enabled);
+  EXPECT_EQ(g_register_calls, 0);
+
+  // 6. End-to-end NdkMediaCodec::Create() with null weak symbol override and
+  // require_frame_rendered_callback=true returns nullptr before opening or
+  // starting AMediaCodec on every API level (handler=nullptr would trigger
+  // SB_CHECK(handler_) if Create() proceeded past the early check).
+  {
+    NdkMediaCodec::ScopedSetOnFrameRenderedCallbackOverrideForTesting override(
+        nullptr);
+    jni_zero::ScopedJavaLocalRef<jobject> null_ref;
+    auto codec = NdkMediaCodec::Create(
+        kSbMediaVideoCodecH264, "c2.android.avc.decoder", {1920, 1080},
+        /*fps=*/30, /*max_frame_size=*/std::nullopt, /*handler=*/nullptr,
+        null_ref, null_ref, /*color_metadata=*/nullptr,
+        /*enable_frame_renderer_listener=*/true,
+        /*require_frame_rendered_callback=*/true,
+        /*require_secured_decoder=*/false,
+        /*require_software_codec=*/false, /*max_video_input_size=*/0,
+        /*query_canonical_name=*/false);
+    EXPECT_EQ(codec, nullptr);
+  }
+
+  // 7. End-to-end NdkMediaCodec::Create() with a real decoder and a failing
+  // registration override (!= AMEDIA_OK) returns nullptr BEFORE registering
+  // async notify callbacks or starting the codec (zero callbacks delivered).
+  std::string decoder_name =
+      MediaCapabilitiesCache::GetInstance()->FindVideoDecoder(
+          "video/avc", /*must_support_secure=*/false,
+          /*must_support_hdr=*/false, /*require_software_codec=*/true,
+          /*must_support_tunnel_mode=*/false);
+  if (decoder_name.empty()) {
+    decoder_name = MediaCapabilitiesCache::GetInstance()->FindVideoDecoder(
+        "video/avc", /*must_support_secure=*/false,
+        /*must_support_hdr=*/false, /*require_software_codec=*/false,
+        /*must_support_tunnel_mode=*/false);
+  }
+  if (!decoder_name.empty()) {
+    class RecordingHandler : public MediaCodec::Handler {
+     public:
+      void OnMediaCodecInputBufferAvailable(int32_t) override {
+        ++async_callbacks;
+      }
+      void OnMediaCodecOutputBufferAvailable(int32_t,
+                                             int32_t,
+                                             int32_t,
+                                             int64_t,
+                                             int32_t) override {
+        ++async_callbacks;
+      }
+      void OnMediaCodecOutputFormatChanged() override { ++async_callbacks; }
+      void OnMediaCodecError(bool, bool, const std::string&) override {
+        ++async_callbacks;
+      }
+      void OnMediaCodecFrameRendered(int64_t) override { ++async_callbacks; }
+      void OnMediaCodecFramesPresented(uint32_t) override { ++async_callbacks; }
+      void OnMediaCodecFirstTunnelFrameReady() override { ++async_callbacks; }
+
+      std::atomic<int> async_callbacks{0};
+    };
+
+    RecordingHandler handler;
+    g_register_calls = 0;
+    g_next_status = AMEDIA_ERROR_UNSUPPORTED;
+    NdkMediaCodec::ScopedSetOnFrameRenderedCallbackOverrideForTesting override(
+        fake_register_fn);
+    jni_zero::ScopedJavaLocalRef<jobject> null_ref;
+    auto codec = NdkMediaCodec::Create(
+        kSbMediaVideoCodecH264, decoder_name, {640, 360}, /*fps=*/30,
+        /*max_frame_size=*/std::nullopt, &handler, null_ref, null_ref,
+        /*color_metadata=*/nullptr,
+        /*enable_frame_renderer_listener=*/true,
+        /*require_frame_rendered_callback=*/true,
+        /*require_secured_decoder=*/false,
+        /*require_software_codec=*/true, /*max_video_input_size=*/0,
+        /*query_canonical_name=*/false);
+    EXPECT_EQ(codec, nullptr);
+    EXPECT_EQ(g_register_calls, 1);
+    EXPECT_EQ(handler.async_callbacks.load(), 0);
+  }
 }
 
 }  // namespace

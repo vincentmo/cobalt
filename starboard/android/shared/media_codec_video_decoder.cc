@@ -464,6 +464,8 @@ MediaCodecVideoDecoder::MediaCodecVideoDecoder(
           output_mode_ == kSbPlayerOutputModePunchOut && !surface_view_ &&
           ShouldApplyTransactionToFrameOnSurfaceCleanup()),
       metrics_state_(stream_config.metrics_state),
+      enable_frame_rendered_counter_pre_api34_(
+          pipeline_config.enable_frame_rendered_counter_pre_api34),
       is_video_frame_tracker_enabled_(android_get_device_api_level() >= 34 ||
                                       tunnel_mode_audio_session_id_),
       media_codec_factory_(std::move(media_codec_factory)),
@@ -1133,6 +1135,10 @@ Result<void> MediaCodecVideoDecoder::CreateMediaDecoder(
   //                    `max_video_capabilities_` and pass to MediaCodecDecoder
   //                    ctor.
   const bool query_canonical_name = metrics_state_ != nullptr;
+  const bool enable_frame_rendered_counter_only =
+      metrics_state_ != nullptr && !is_video_frame_tracker_enabled_ &&
+      output_mode_ == kSbPlayerOutputModePunchOut &&
+      enable_frame_rendered_counter_pre_api34_;
   auto result = MediaCodecDecoder::CreateForVideo(
       *media_codec_factory_, job_queue(), /*host=*/this,
       video_stream_info.codec, video_stream_info.frame_size, max_video_size_,
@@ -1140,10 +1146,11 @@ Result<void> MediaCodecVideoDecoder::CreateMediaDecoder(
       color_metadata_ ? &*color_metadata_ : nullptr, require_software_codec_,
       video_stream_info.color_metadata.bits_per_channel > 8,
       std::bind(&MediaCodecVideoDecoder::OnFrameRendered, this, _1),
+      std::bind(&MediaCodecVideoDecoder::OnFramesPresented, this, _1),
       std::bind(&MediaCodecVideoDecoder::OnFirstTunnelFrameReady, this),
       tunnel_mode_audio_session_id_, is_video_frame_tracker_enabled_,
-      max_video_input_size_, flush_delay_usec_, use_dual_threads_,
-      query_canonical_name,
+      enable_frame_rendered_counter_only, max_video_input_size_,
+      flush_delay_usec_, use_dual_threads_, query_canonical_name,
       MediaCodecDecoder::VideoExperimentalOptions{
           /*skip_video_frames_over_60_fps=*/skip_video_frames_over_60_fps_,
           /*enable_ndk_video=*/enable_ndk_video_,
@@ -1488,6 +1495,12 @@ void MediaCodecVideoDecoder::OnFrameRendered(int64_t frame_timestamp) {
   }
   if (video_frame_tracker_) {
     video_frame_tracker_->OnFrameRendered(frame_timestamp);
+  }
+}
+
+void MediaCodecVideoDecoder::OnFramesPresented(uint32_t delta) {
+  if (metrics_state_ && output_mode_ == kSbPlayerOutputModePunchOut) {
+    metrics_state_->AddPresentedVideoFrames(delta);
   }
 }
 
