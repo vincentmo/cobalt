@@ -31,7 +31,10 @@ import android.media.MediaFormat;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.Process;
+import android.os.SystemClock;
 import android.util.Size;
 import android.view.Surface;
 import androidx.annotation.GuardedBy;
@@ -94,10 +97,33 @@ class MediaCodecBridge {
     return DecoderFramework.UNKNOWN;
   }
 
+  private static final long MIN_PRESENTED_PUSH_INTERVAL_MS = 250L;
+
+  private static final class FrameRenderedHandlerHolder {
+    static final Handler HANDLER = createHandler();
+
+    private static Handler createHandler() {
+      HandlerThread thread =
+          new HandlerThread("CobaltFrameRendered", Process.THREAD_PRIORITY_DEFAULT);
+      thread.setDaemon(true);
+      thread.start();
+      return new Handler(thread.getLooper());
+    }
+  }
+
   private final Object mNativeBridgeLock = new Object();
 
   @GuardedBy("mNativeBridgeLock")
   private long mNativeMediaCodecBridge;
+
+  @GuardedBy("mNativeBridgeLock")
+  private int mPendingPresentedFrames;
+
+  @GuardedBy("mNativeBridgeLock")
+  private boolean mHasPushedPresentedFrames;
+
+  @GuardedBy("mNativeBridgeLock")
+  private long mLastPresentedPushMs;
 
   private final String mCodecName;
   private final SynchronizedHolder<MediaCodec, IllegalStateException> mMediaCodec =
@@ -116,6 +142,7 @@ class MediaCodecBridge {
   private boolean mSkipVideoFramesOver60Fps = false;
   private final boolean mIsTunnelingPlayback;
   private final boolean mEnableFrameRendererListener;
+  private final boolean mEnableFrameRenderedCounterOnly;
 
   private final MediaCodec.OnFrameRenderedListener mFrameRendererListener;
   private MediaCodec.OnFirstTunnelFrameReadyListener mFirstTunnelFrameReadyListener;
@@ -305,7 +332,8 @@ class MediaCodecBridge {
       MediaCodec mediaCodec,
       String codecName,
       int tunnelModeAudioSessionId,
-      boolean enableFrameRendererListener) {
+      boolean enableFrameRendererListener,
+      boolean enableFrameRenderedCounterOnly) {
     if (mediaCodec == null) {
       throw new IllegalArgumentException();
     }
@@ -314,6 +342,7 @@ class MediaCodecBridge {
     mCodecName = codecName != null ? codecName : "unknown";
     mIsTunnelingPlayback = tunnelModeAudioSessionId != TunnelModeAudioSessionId.NONE;
     mEnableFrameRendererListener = enableFrameRendererListener;
+    mEnableFrameRenderedCounterOnly = enableFrameRenderedCounterOnly;
     mCallback =
         new MediaCodec.Callback() {
           @Override
@@ -384,22 +413,40 @@ class MediaCodecBridge {
 
     mMediaCodec.get().setCallback(mCallback, mMainHandler);
 
-    if (mEnableFrameRendererListener) {
+    if (mEnableFrameRendererListener || mEnableFrameRenderedCounterOnly) {
       mFrameRendererListener =
           new MediaCodec.OnFrameRenderedListener() {
             @Override
             public void onFrameRendered(MediaCodec codec, long presentationTimeUs, long nanoTime) {
+              // Read elapsedRealtime outside mNativeBridgeLock to minimize lock hold time.
+              final long nowMs =
+                  mEnableFrameRendererListener ? 0L : SystemClock.elapsedRealtime();
               synchronized (mNativeBridgeLock) {
                 if (mNativeMediaCodecBridge == 0) {
                   return;
                 }
-                MediaCodecBridgeJni.get()
-                    .onMediaCodecFrameRendered(
-                        mNativeMediaCodecBridge, presentationTimeUs, nanoTime);
+                if (mEnableFrameRendererListener) {
+                  MediaCodecBridgeJni.get()
+                      .onMediaCodecFrameRendered(
+                          mNativeMediaCodecBridge, presentationTimeUs, nanoTime);
+                } else {
+                  mPendingPresentedFrames++;
+                  if (!mHasPushedPresentedFrames
+                      || nowMs - mLastPresentedPushMs >= MIN_PRESENTED_PUSH_INTERVAL_MS) {
+                    MediaCodecBridgeJni.get()
+                        .onMediaCodecFramesPresented(
+                            mNativeMediaCodecBridge, mPendingPresentedFrames);
+                    mPendingPresentedFrames = 0;
+                    mHasPushedPresentedFrames = true;
+                    mLastPresentedPushMs = nowMs;
+                  }
+                }
               }
             }
           };
-      mMediaCodec.get().setOnFrameRenderedListener(mFrameRendererListener, mMainHandler);
+      Handler frameRenderedHandler =
+          mEnableFrameRendererListener ? mMainHandler : FrameRenderedHandlerHolder.HANDLER;
+      mMediaCodec.get().setOnFrameRenderedListener(mFrameRendererListener, frameRenderedHandler);
     } else {
       mFrameRendererListener = null;
     }
@@ -437,6 +484,7 @@ class MediaCodecBridge {
       int tunnelModeAudioSessionId,
       int maxVideoInputSize,
       boolean enableFrameRendererListener,
+      boolean enableFrameRenderedCounterOnly,
       boolean skipVideoFramesOver60Fps,
       boolean queryCanonicalName,
       CreateMediaCodecBridgeResult outCreateMediaCodecBridgeResult) {
@@ -511,7 +559,8 @@ class MediaCodecBridge {
             mediaCodec,
             decoderName,
             tunnelModeAudioSessionId,
-            enableFrameRendererListener);
+            enableFrameRendererListener,
+            enableFrameRenderedCounterOnly);
     bridge.mSkipVideoFramesOver60Fps = skipVideoFramesOver60Fps;
     MediaCodecOutputTracker.get().register(bridge);
     MediaFormat mediaFormat =
@@ -798,11 +847,23 @@ class MediaCodecBridge {
   }
 
   @CalledByNative
-  public void release() {
+  private int drainPendingPresentedFrames() {
+    synchronized (mNativeBridgeLock) {
+      int drained = mPendingPresentedFrames;
+      mPendingPresentedFrames = 0;
+      return drained;
+    }
+  }
+
+  @CalledByNative
+  public int release() {
+    int drained = 0;
     try {
       MediaCodecOutputTracker.get().unregister(this);
       synchronized (mNativeBridgeLock) {
         mNativeMediaCodecBridge = 0;
+        drained = mPendingPresentedFrames;
+        mPendingPresentedFrames = 0;
       }
 
       // We skip calling stop() on Android 11, as this version has a race condition
@@ -835,6 +896,7 @@ class MediaCodecBridge {
       // in teardown. See b/455621481.
       Log.e(TAG, "Exception or Error during MediaCodecBridge release(): codec=" + mCodecName, t);
     }
+    return drained;
   }
 
   @CalledByNative
@@ -1226,6 +1288,8 @@ class MediaCodecBridge {
 
     void onMediaCodecFrameRendered(
         long nativeMediaCodecBridge, long presentationTimeUs, long renderAtSystemTimeNs);
+
+    void onMediaCodecFramesPresented(long nativeMediaCodecBridge, int delta);
 
     void onMediaCodecFirstTunnelFrameReady(long nativeMediaCodecBridge);
   }

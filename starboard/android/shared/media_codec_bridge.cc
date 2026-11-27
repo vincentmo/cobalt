@@ -158,6 +158,7 @@ MediaCodecBridge::CreateVideoMediaCodec(
           TUNNEL_MODE_AUDIO_SESSION_ID_NONE),
       platform_options.max_input_size,
       platform_options.enable_frame_renderer_listener,
+      platform_options.enable_frame_rendered_counter_only,
       platform_options.skip_video_frames_over_60_fps,
       platform_options.query_canonical_name,
       j_create_media_codec_bridge_result);
@@ -199,7 +200,10 @@ MediaCodecBridge::CreateVideoMediaCodec(
   }
 
   native_media_codec_bridge->is_frame_rendered_callback_enabled_ =
-      platform_options.enable_frame_renderer_listener;
+      platform_options.enable_frame_renderer_listener ||
+      platform_options.enable_frame_rendered_counter_only;
+  native_media_codec_bridge->enable_frame_rendered_counter_only_ =
+      platform_options.enable_frame_rendered_counter_only;
   native_media_codec_bridge->Initialize(j_media_codec_bridge.obj());
   return native_media_codec_bridge;
 }
@@ -214,7 +218,10 @@ MediaCodecBridge::~MediaCodecBridge() {
   }
 
   JNIEnv* env = AttachCurrentThread();
-  Java_MediaCodecBridge_release(env, j_media_codec_bridge_);
+  jint drained = Java_MediaCodecBridge_release(env, j_media_codec_bridge_);
+  if (enable_frame_rendered_counter_only_ && drained > 0) {
+    handler_->OnMediaCodecFramesPresented(static_cast<uint32_t>(drained));
+  }
 }
 
 void MediaCodecBridge::Initialize(jobject j_media_codec_bridge) {
@@ -331,7 +338,15 @@ bool MediaCodecBridge::Restart() {
 
 jint MediaCodecBridge::Flush() {
   JNIEnv* env = AttachCurrentThread();
-  return Java_MediaCodecBridge_flush(env, j_media_codec_bridge_);
+  jint status = Java_MediaCodecBridge_flush(env, j_media_codec_bridge_);
+  if (enable_frame_rendered_counter_only_) {
+    jint drained = Java_MediaCodecBridge_drainPendingPresentedFrames(
+        env, j_media_codec_bridge_);
+    if (drained > 0) {
+      handler_->OnMediaCodecFramesPresented(static_cast<uint32_t>(drained));
+    }
+  }
+  return status;
 }
 
 std::optional<FrameSize> MediaCodecBridge::GetOutputSize() {
@@ -398,6 +413,12 @@ void MediaCodecBridge::OnMediaCodecFrameRendered(
     jlong presentation_time_us,
     jlong render_at_system_time_ns) {
   handler_->OnMediaCodecFrameRendered(presentation_time_us);
+}
+
+void MediaCodecBridge::OnMediaCodecFramesPresented(JNIEnv* env, jint delta) {
+  if (delta > 0) {
+    handler_->OnMediaCodecFramesPresented(static_cast<uint32_t>(delta));
+  }
 }
 
 void MediaCodecBridge::OnMediaCodecFirstTunnelFrameReady(JNIEnv* env) {

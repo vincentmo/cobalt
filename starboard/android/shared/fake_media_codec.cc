@@ -168,6 +168,10 @@ void FakeMediaCodec::SimulateFrameRendered(int64_t presentation_time_us) {
   handler_->OnMediaCodecFrameRendered(presentation_time_us);
 }
 
+void FakeMediaCodec::SimulateFramesPresented(uint32_t delta) {
+  handler_->OnMediaCodecFramesPresented(delta);
+}
+
 void FakeMediaCodec::SetFrameRenderedCallbackEnabled(bool enabled) {
   frame_rendered_callback_enabled_.store(enabled, std::memory_order_release);
 }
@@ -240,7 +244,8 @@ FakeMediaCodecFactory::CreateVideoMediaCodec(
   auto fake =
       std::make_unique<FakeMediaCodec>(handler, &last_created_video_codec_);
   fake->SetFrameRenderedCallbackEnabled(frame_rendered_override.value_or(
-      platform_options.enable_frame_renderer_listener));
+      platform_options.enable_frame_renderer_listener ||
+      platform_options.enable_frame_rendered_counter_only));
   fake->SetCanonicalName(platform_options.query_canonical_name
                              ? std::move(canonical_name)
                              : std::string());
