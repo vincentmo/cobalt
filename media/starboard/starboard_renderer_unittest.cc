@@ -704,24 +704,14 @@ TEST_F(StarboardRendererTest,
   SbPlayer player = InitializeWithAudioAndVideo();
   ASSERT_NO_FATAL_FAILURE(StartPlayback(player));
 
-  uint64_t sb_decoded = 0;
-  bool has_sb_decoded = true;
-  uint64_t sb_presented = 0;
-  bool has_sb_presented = false;
-  uint8_t sb_presented_accuracy = 0;
-  EXPECT_CALL(mock_sbplayer_interface_,
-              GetVideoFrameMetrics(player, _, _, _, _, _))
-      .WillRepeatedly(Invoke([&](SbPlayer /*player*/, uint64_t* out_decoded,
-                                 bool* out_has_decoded, uint64_t* out_presented,
-                                 bool* out_has_presented,
-                                 uint8_t* out_presented_accuracy) {
-        *out_decoded = sb_decoded;
-        *out_has_decoded = has_sb_decoded;
-        *out_presented = sb_presented;
-        *out_has_presented = has_sb_presented;
-        *out_presented_accuracy = sb_presented_accuracy;
-        return true;
-      }));
+  VideoFrameMetrics live_metrics{
+      .decoded_video_frames = 0u,
+      .presented_video_frames = std::nullopt,
+      .presented_video_frames_accuracy = 0u,
+  };
+  EXPECT_CALL(mock_sbplayer_interface_, GetVideoFrameMetrics(player))
+      .WillRepeatedly(
+          Invoke([&](SbPlayer /*player*/) { return live_metrics; }));
 
   // Even with zero frames so far, latching has_decoded posts one statistics
   // update so Blink exposes 0 instead of null.
@@ -739,9 +729,8 @@ TEST_F(StarboardRendererTest,
 
   // Advancing starboard_presented_video_frames while video_frames_decoded == 0
   // posts both the new capability latch, accuracy, and exact delta.
-  has_sb_presented = true;
-  sb_presented = 7;
-  sb_presented_accuracy = 1;  // Exact
+  live_metrics.presented_video_frames = 7u;
+  live_metrics.presented_video_frames_accuracy = 1u;  // Exact
   stats = PollStatistics();
   ASSERT_EQ(stats.size(), 1u);
   EXPECT_TRUE(stats[0].has_starboard_decoded_video_frames);
@@ -752,7 +741,7 @@ TEST_F(StarboardRendererTest,
 
   // An accuracy increase (Exact=1 -> LowerBound=2) must post even with zero
   // frame delta so downstream PipelineImpl latches immediately.
-  sb_presented_accuracy = 2;  // LowerBound
+  live_metrics.presented_video_frames_accuracy = 2u;  // LowerBound
   stats = PollStatistics();
   ASSERT_EQ(stats.size(), 1u);
   EXPECT_TRUE(stats[0].has_starboard_presented_video_frames);
@@ -763,8 +752,8 @@ TEST_F(StarboardRendererTest,
   EXPECT_TRUE(PollStatistics().empty());
 
   // Subsequent delta reports only the increment and keeps accuracy.
-  sb_decoded = 10;
-  sb_presented = 12;
+  live_metrics.decoded_video_frames = 10u;
+  live_metrics.presented_video_frames = 12u;
   stats = PollStatistics();
   ASSERT_EQ(stats.size(), 1u);
   EXPECT_EQ(stats[0].starboard_decoded_video_frames, 10u);
@@ -777,19 +766,11 @@ TEST_F(StarboardRendererTest,
   SbPlayer player = InitializeWithAudioAndVideo();
   ASSERT_NO_FATAL_FAILURE(StartPlayback(player));
 
-  uint64_t sb_presented = 5;
-  EXPECT_CALL(mock_sbplayer_interface_,
-              GetVideoFrameMetrics(player, _, _, _, _, _))
-      .WillRepeatedly(Invoke([&](SbPlayer /*player*/, uint64_t* out_decoded,
-                                 bool* out_has_decoded, uint64_t* out_presented,
-                                 bool* out_has_presented,
-                                 uint8_t* out_presented_accuracy) {
-        *out_decoded = 0;
-        *out_has_decoded = false;
-        *out_presented = sb_presented;
-        *out_has_presented = true;
-        *out_presented_accuracy = 1;  // Exact
-        return true;
+  EXPECT_CALL(mock_sbplayer_interface_, GetVideoFrameMetrics(player))
+      .WillRepeatedly(Return(VideoFrameMetrics{
+          .decoded_video_frames = std::nullopt,
+          .presented_video_frames = 5u,
+          .presented_video_frames_accuracy = 1u,  // Exact
       }));
 
   SetPlayerInfo(player, /*video_frames_decoded=*/0, /*video_frames_dropped=*/0);
@@ -808,18 +789,13 @@ TEST_F(StarboardRendererTest,
   ASSERT_NO_FATAL_FAILURE(StartPlayback(player));
 
   uint8_t sb_accuracy = 99;
-  EXPECT_CALL(mock_sbplayer_interface_,
-              GetVideoFrameMetrics(player, _, _, _, _, _))
-      .WillRepeatedly(Invoke([&](SbPlayer /*player*/, uint64_t* out_decoded,
-                                 bool* out_has_decoded, uint64_t* out_presented,
-                                 bool* out_has_presented,
-                                 uint8_t* out_presented_accuracy) {
-        *out_decoded = 0;
-        *out_has_decoded = false;
-        *out_presented = 3;
-        *out_has_presented = true;
-        *out_presented_accuracy = sb_accuracy;
-        return true;
+  EXPECT_CALL(mock_sbplayer_interface_, GetVideoFrameMetrics(player))
+      .WillRepeatedly(Invoke([&](SbPlayer /*player*/) {
+        return VideoFrameMetrics{
+            .decoded_video_frames = std::nullopt,
+            .presented_video_frames = 3u,
+            .presented_video_frames_accuracy = sb_accuracy,
+        };
       }));
 
   SetPlayerInfo(player, /*video_frames_decoded=*/0, /*video_frames_dropped=*/0);
@@ -846,18 +822,11 @@ TEST_F(StarboardRendererTest,
   SbPlayer player1 = InitializeWithAudioAndVideo();
   ASSERT_NO_FATAL_FAILURE(StartPlayback(player1));
 
-  EXPECT_CALL(mock_sbplayer_interface_,
-              GetVideoFrameMetrics(player1, _, _, _, _, _))
-      .WillRepeatedly(Invoke([](SbPlayer /*player*/, uint64_t* out_decoded,
-                                bool* out_has_decoded, uint64_t* out_presented,
-                                bool* out_has_presented,
-                                uint8_t* out_presented_accuracy) {
-        *out_decoded = 8;
-        *out_has_decoded = true;
-        *out_presented = 6;
-        *out_has_presented = true;
-        *out_presented_accuracy = 2;  // LowerBound
-        return true;
+  EXPECT_CALL(mock_sbplayer_interface_, GetVideoFrameMetrics(player1))
+      .WillRepeatedly(Return(VideoFrameMetrics{
+          .decoded_video_frames = 8u,
+          .presented_video_frames = 6u,
+          .presented_video_frames_accuracy = 2u,  // LowerBound
       }));
 
   ASSERT_NO_FATAL_FAILURE(
@@ -895,22 +864,14 @@ TEST_F(StarboardRendererTest,
                                                   second_init_cb.Get());
   ASSERT_NO_FATAL_FAILURE(StartPlayback(player2));
 
-  uint64_t sb2_decoded = 0;
-  uint64_t sb2_presented = 0;
-  uint8_t sb2_accuracy = 0;
-  EXPECT_CALL(mock_sbplayer_interface_,
-              GetVideoFrameMetrics(player2, _, _, _, _, _))
-      .WillRepeatedly(Invoke([&](SbPlayer /*player*/, uint64_t* out_decoded,
-                                 bool* out_has_decoded, uint64_t* out_presented,
-                                 bool* out_has_presented,
-                                 uint8_t* out_presented_accuracy) {
-        *out_decoded = sb2_decoded;
-        *out_has_decoded = true;
-        *out_presented = sb2_presented;
-        *out_has_presented = true;
-        *out_presented_accuracy = sb2_accuracy;
-        return true;
-      }));
+  VideoFrameMetrics sb2_metrics{
+      .decoded_video_frames = 0u,
+      .presented_video_frames = 0u,
+      .presented_video_frames_accuracy = 0u,
+  };
+  EXPECT_CALL(mock_sbplayer_interface_, GetVideoFrameMetrics(player2))
+      .WillRepeatedly(
+          Invoke([&](SbPlayer /*player*/) { return sb2_metrics; }));
 
   // Even with 0 frames and 0 bytes, capability flags must re-latch because
   // reported_starboard_{decoded,presented}_capable_ were reset to false.
@@ -926,7 +887,7 @@ TEST_F(StarboardRendererTest,
   // Accuracy increasing from 0 -> 1 (strictly less than player1's 2) must still
   // post with zero deltas, proving reported_starboard_presented_accuracy_ was
   // reset to 0 on CreatePlayerBridge().
-  sb2_accuracy = 1;
+  sb2_metrics.presented_video_frames_accuracy = 1u;
   stats = PollStatistics();
   ASSERT_EQ(stats.size(), 1u);
   EXPECT_EQ(stats[0].starboard_presented_video_frames_accuracy, 1u);
@@ -939,8 +900,8 @@ TEST_F(StarboardRendererTest,
   ASSERT_NO_FATAL_FAILURE(
       WriteAndDeallocateSample(player2, DemuxerStream::VIDEO, 5));
   SetPlayerInfo(player2, /*video_frames_decoded=*/2, /*video_frames_dropped=*/1);
-  sb2_decoded = 2;
-  sb2_presented = 1;
+  sb2_metrics.decoded_video_frames = 2u;
+  sb2_metrics.presented_video_frames = 1u;
   stats = PollStatistics();
   ASSERT_EQ(stats.size(), 1u);
   EXPECT_EQ(stats[0].audio_bytes_decoded, 3u);

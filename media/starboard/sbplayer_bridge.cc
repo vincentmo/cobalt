@@ -59,6 +59,9 @@ namespace media {
 
 namespace {
 
+// Clamps out-of-range Starboard C ABI accuracy values (> LowerBound) to
+// Unknown so invalid inputs cannot poison the std::max latch or fail Mojo
+// StructTraits validation.
 uint8_t NormalizePresentedFramesAccuracy(uint8_t accuracy) {
   return accuracy <= kStarboardExtensionPresentedFramesAccuracyLowerBound
              ? accuracy
@@ -681,26 +684,20 @@ void SbPlayerBridge::Suspend() {
   // Snapshot native PlayerMetrics before DestroyPlayer() so counters remain
   // monotonic across Suspend()/Resume() without flipping audio-only or legacy
   // Evergreen players to non-null.
-  uint64_t decoded = 0;
-  bool has_decoded = false;
-  uint64_t presented = 0;
-  bool has_presented = false;
-  uint8_t presented_accuracy = 0;
-  if (sbplayer_interface_->GetVideoFrameMetrics(
-          player_, &decoded, &has_decoded, &presented, &has_presented,
-          &presented_accuracy)) {
-    if (has_decoded) {
-      base_starboard_decoded_frames_ += decoded;
+  if (auto metrics = sbplayer_interface_->GetVideoFrameMetrics(player_)) {
+    if (metrics->decoded_video_frames.has_value()) {
+      base_starboard_decoded_frames_ += *metrics->decoded_video_frames;
+      has_cached_starboard_decoded_ = true;
     }
-    if (has_presented) {
-      base_starboard_presented_frames_ += presented;
+    if (metrics->presented_video_frames.has_value()) {
+      base_starboard_presented_frames_ += *metrics->presented_video_frames;
       cached_starboard_presented_accuracy_ = std::max(
           cached_starboard_presented_accuracy_,
-          NormalizePresentedFramesAccuracy(presented_accuracy));
+          NormalizePresentedFramesAccuracy(
+              metrics->presented_video_frames_accuracy));
+      has_cached_starboard_presented_ = true;
     }
     has_cached_starboard_metrics_ = true;
-    has_cached_starboard_decoded_ |= has_decoded;
-    has_cached_starboard_presented_ |= has_presented;
   }
   // The SbPlayer created on Resume() restarts its counters at 0.
   video_frames_decoded_.OnPlayerDestroyed();
@@ -1167,80 +1164,55 @@ SbPlayerBridge::PlayerInfo SbPlayerBridge::GetInfo() {
   return info;
 }
 
-bool SbPlayerBridge::GetVideoFrameMetrics(
-    uint64_t* out_decoded_video_frames,
-    bool* out_has_decoded_video_frames,
-    uint64_t* out_presented_video_frames,
-    bool* out_has_presented_video_frames,
-    uint8_t* out_presented_video_frames_accuracy) {
+std::optional<VideoFrameMetrics> SbPlayerBridge::GetVideoFrameMetrics() {
   DCHECK(task_runner_->RunsTasksInCurrentSequence());
-  DCHECK(out_decoded_video_frames);
-  DCHECK(out_has_decoded_video_frames);
-  DCHECK(out_presented_video_frames);
-  DCHECK(out_has_presented_video_frames);
-  DCHECK(out_presented_video_frames_accuracy);
 
   if (state_ == kSuspended || !SbPlayerIsValid(player_)) {
     if (!has_cached_starboard_metrics_) {
-      *out_decoded_video_frames = 0;
-      *out_has_decoded_video_frames = false;
-      *out_presented_video_frames = 0;
-      *out_has_presented_video_frames = false;
-      *out_presented_video_frames_accuracy = 0;
-      return false;
+      return std::nullopt;
     }
-    *out_has_decoded_video_frames = has_cached_starboard_decoded_;
-    *out_decoded_video_frames =
-        has_cached_starboard_decoded_ ? base_starboard_decoded_frames_ : 0;
-    *out_has_presented_video_frames = has_cached_starboard_presented_;
-    *out_presented_video_frames =
-        has_cached_starboard_presented_ ? base_starboard_presented_frames_ : 0;
-    *out_presented_video_frames_accuracy =
-        has_cached_starboard_presented_ ? cached_starboard_presented_accuracy_
-                                        : 0;
-    return true;
+    VideoFrameMetrics cached;
+    if (has_cached_starboard_decoded_) {
+      cached.decoded_video_frames = base_starboard_decoded_frames_;
+    }
+    if (has_cached_starboard_presented_) {
+      cached.presented_video_frames = base_starboard_presented_frames_;
+      cached.presented_video_frames_accuracy =
+          cached_starboard_presented_accuracy_;
+    }
+    return cached;
   }
 
-  uint64_t live_decoded = 0;
-  bool live_has_decoded = false;
-  uint64_t live_presented = 0;
-  bool live_has_presented = false;
-  uint8_t live_presented_accuracy = 0;
-  const bool live_ok = sbplayer_interface_->GetVideoFrameMetrics(
-      player_, &live_decoded, &live_has_decoded, &live_presented,
-      &live_has_presented, &live_presented_accuracy);
-  if (!live_ok && !has_cached_starboard_metrics_) {
-    *out_decoded_video_frames = 0;
-    *out_has_decoded_video_frames = false;
-    *out_presented_video_frames = 0;
-    *out_has_presented_video_frames = false;
-    *out_presented_video_frames_accuracy = 0;
-    return false;
+  std::optional<VideoFrameMetrics> live =
+      sbplayer_interface_->GetVideoFrameMetrics(player_);
+  if (!live.has_value() && !has_cached_starboard_metrics_) {
+    return std::nullopt;
   }
 
-  const bool has_decoded =
-      has_cached_starboard_decoded_ || (live_ok && live_has_decoded);
-  const bool has_presented =
-      has_cached_starboard_presented_ || (live_ok && live_has_presented);
-  const uint8_t live_accuracy =
-      (live_ok && live_has_presented)
-          ? NormalizePresentedFramesAccuracy(live_presented_accuracy)
-          : uint8_t{kStarboardExtensionPresentedFramesAccuracyUnknown};
-  *out_has_decoded_video_frames = has_decoded;
-  *out_decoded_video_frames =
-      has_decoded ? base_starboard_decoded_frames_ +
-                        ((live_ok && live_has_decoded) ? live_decoded : 0)
-                  : 0;
-  *out_has_presented_video_frames = has_presented;
-  *out_presented_video_frames =
-      has_presented ? base_starboard_presented_frames_ +
-                          ((live_ok && live_has_presented) ? live_presented : 0)
-                    : 0;
-  *out_presented_video_frames_accuracy =
-      has_presented
-          ? std::max(cached_starboard_presented_accuracy_, live_accuracy)
-          : 0;
-  return true;
+  VideoFrameMetrics result;
+  const bool live_has_decoded =
+      live.has_value() && live->decoded_video_frames.has_value();
+  if (has_cached_starboard_decoded_ || live_has_decoded) {
+    result.decoded_video_frames =
+        base_starboard_decoded_frames_ +
+        (live_has_decoded ? *live->decoded_video_frames : 0);
+  }
+
+  const bool live_has_presented =
+      live.has_value() && live->presented_video_frames.has_value();
+  if (has_cached_starboard_presented_ || live_has_presented) {
+    result.presented_video_frames =
+        base_starboard_presented_frames_ +
+        (live_has_presented ? *live->presented_video_frames : 0);
+    const uint8_t live_accuracy =
+        live_has_presented
+            ? NormalizePresentedFramesAccuracy(
+                  live->presented_video_frames_accuracy)
+            : uint8_t{kStarboardExtensionPresentedFramesAccuracyUnknown};
+    result.presented_video_frames_accuracy =
+        std::max(cached_starboard_presented_accuracy_, live_accuracy);
+  }
+  return result;
 }
 
 void SbPlayerBridge::UpdateBounds() {

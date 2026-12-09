@@ -15,6 +15,9 @@
 #ifndef MEDIA_STARBOARD_SBPLAYER_INTERFACE_H_
 #define MEDIA_STARBOARD_SBPLAYER_INTERFACE_H_
 
+#include <cstdint>
+#include <optional>
+
 #include "base/time/time.h"
 #include "build/build_config.h"
 #include "media/base/media_export.h"
@@ -35,6 +38,20 @@
 struct StarboardExtensionPlayerMetricsApi;
 
 namespace media {
+
+// Native Starboard video frame counters for an SbPlayer. Absent optionals mean
+// the counter is unsupported or unavailable for the current player (for
+// example, decoded frames in Android tunnel mode, or presented frames when
+// frame-rendered tracking is inactive).
+struct VideoFrameMetrics {
+  std::optional<uint64_t> decoded_video_frames;
+  std::optional<uint64_t> presented_video_frames;
+  // Matches StarboardExtensionPresentedFramesAccuracy
+  // (Unknown=0, Exact=1, LowerBound=2).
+  uint8_t presented_video_frames_accuracy = 0;
+
+  bool operator==(const VideoFrameMetrics&) const = default;
+};
 
 class MEDIA_EXPORT SbPlayerInterface {
  public:
@@ -75,13 +92,8 @@ class MEDIA_EXPORT SbPlayerInterface {
 
   virtual void GetInfo(SbPlayer player, SbPlayerInfo* out_player_info) = 0;
 
-  virtual bool GetVideoFrameMetrics(
-      SbPlayer player,
-      uint64_t* out_decoded_video_frames,
-      bool* out_has_decoded_video_frames,
-      uint64_t* out_presented_video_frames,
-      bool* out_has_presented_video_frames,
-      uint8_t* out_presented_video_frames_accuracy) = 0;
+  virtual std::optional<VideoFrameMetrics> GetVideoFrameMetrics(
+      SbPlayer player) = 0;
 
   virtual SbDecodeTarget GetCurrentFrame(SbPlayer player) = 0;
 
@@ -179,13 +191,8 @@ class MEDIA_EXPORT DefaultSbPlayerInterface final : public SbPlayerInterface {
   bool SetPlaybackRate(SbPlayer player, double playback_rate) override;
   void SetVolume(SbPlayer player, double volume) override;
   void GetInfo(SbPlayer player, SbPlayerInfo* out_player_info) override;
-  bool GetVideoFrameMetrics(
-      SbPlayer player,
-      uint64_t* out_decoded_video_frames,
-      bool* out_has_decoded_video_frames,
-      uint64_t* out_presented_video_frames,
-      bool* out_has_presented_video_frames,
-      uint8_t* out_presented_video_frames_accuracy) override;
+  std::optional<VideoFrameMetrics> GetVideoFrameMetrics(
+      SbPlayer player) override;
 
   // Validates a PlayerMetrics extension struct returned by
   // SbSystemGetExtension.
@@ -194,15 +201,10 @@ class MEDIA_EXPORT DefaultSbPlayerInterface final : public SbPlayerInterface {
 
   // Invokes a validated PlayerMetrics extension, clamping any out-of-range
   // accuracy (> kStarboardExtensionPresentedFramesAccuracyLowerBound) to
-  // Unknown and zeroing all non-null out-pointers whenever returning false.
-  static bool InvokePlayerMetricsApi(
+  // Unknown and returning std::nullopt when unavailable or the call fails.
+  static std::optional<VideoFrameMetrics> InvokePlayerMetricsApi(
       const StarboardExtensionPlayerMetricsApi* api,
-      SbPlayer player,
-      uint64_t* out_decoded_video_frames,
-      bool* out_has_decoded_video_frames,
-      uint64_t* out_presented_video_frames,
-      bool* out_has_presented_video_frames,
-      uint8_t* out_presented_video_frames_accuracy);
+      SbPlayer player);
 
   SbDecodeTarget GetCurrentFrame(SbPlayer player) override;
 

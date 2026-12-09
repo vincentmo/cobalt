@@ -15,6 +15,7 @@
 #include "starboard/android/shared/media_codec_video_decoder.h"
 
 #include <jni.h>
+#include <strings.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -325,11 +326,7 @@ uint8_t MediaCodecVideoDecoder::ClassifyPresentedFramesAccuracy(
   if (api_level >= 34) {
     return kStarboardExtensionPresentedFramesAccuracyExact;
   }
-  if (!is_tunnel_mode && canonical_name.size() >= 4 &&
-      (canonical_name[0] == 'o' || canonical_name[0] == 'O') &&
-      (canonical_name[1] == 'm' || canonical_name[1] == 'M') &&
-      (canonical_name[2] == 'x' || canonical_name[2] == 'X') &&
-      canonical_name[3] == '.') {
+  if (!is_tunnel_mode && strncasecmp(canonical_name.c_str(), "omx.", 4) == 0) {
     return kStarboardExtensionPresentedFramesAccuracyLowerBound;
   }
   return kStarboardExtensionPresentedFramesAccuracyUnknown;
@@ -437,6 +434,9 @@ MediaCodecVideoDecoder::MediaCodecVideoDecoder(
         kVideoFrameTrackerCapacity, ignore_stale_rendered_frames_after_seek_);
   }
 
+  // In tunneled playback, decoded video frames bypass MediaCodec output buffer
+  // callbacks and go directly from the hardware decoder to the display, so we
+  // cannot count decoded frames and must leave decodedVideoFrames unset (null).
   if (metrics_state_ && !tunnel_mode_audio_session_id_) {
     metrics_state_->SetHasDecodedVideoFrames(true);
   }

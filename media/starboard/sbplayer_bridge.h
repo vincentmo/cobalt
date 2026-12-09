@@ -151,11 +151,7 @@ class SbPlayerBridge {
   void SetVolume(float volume);
   void SetPlaybackRate(double playback_rate);
   PlayerInfo GetInfo();
-  bool GetVideoFrameMetrics(uint64_t* out_decoded_video_frames,
-                            bool* out_has_decoded_video_frames,
-                            uint64_t* out_presented_video_frames,
-                            bool* out_has_presented_video_frames,
-                            uint8_t* out_presented_video_frames_accuracy);
+  std::optional<VideoFrameMetrics> GetVideoFrameMetrics();
   std::vector<SbMediaAudioConfiguration> GetAudioConfigurations();
 
 #if BUILDFLAG(IS_IOS_TVOS)

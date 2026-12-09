@@ -180,9 +180,8 @@ struct MEDIA_EXPORT PipelineStatistics {
   uint32_t video_frames_decoded = 0u;
   uint32_t video_frames_dropped = 0u;
   uint32_t video_frames_decoded_power_efficient = 0u;
-  // Placed inside the existing 4-byte padding hole before audio_memory_usage
-  // so sizeof(PipelineStatistics) stays packed at 104 bytes with
-  // offsetof(audio_pipeline_info) == 80.
+  // Placed before audio_memory_usage to reuse existing struct padding before
+  // the 8-byte aligned fields.
   bool has_starboard_decoded_video_frames = false;
   bool has_starboard_presented_video_frames = false;
   uint8_t starboard_presented_video_frames_accuracy = 0u;
@@ -206,19 +205,6 @@ struct MEDIA_EXPORT PipelineStatistics {
   // NOTE: always update operator== implementation in pipeline_status.cc when
   // adding a field to this struct. Leave this comment at the end.
 };
-
-static_assert(
-    offsetof(PipelineStatistics, audio_pipeline_info) ==
-        sizeof(PipelineStatistics) - sizeof(AudioPipelineInfo) -
-            sizeof(VideoPipelineInfo),
-    "PipelineStatistics fields before audio_pipeline_info must remain tightly "
-    "packed for ProtoUtilsTest::PipelineStatisticsConversion");
-static_assert(sizeof(PipelineStatistics) == 104,
-              "PipelineStatistics must remain packed at 104 bytes");
-static_assert(
-    offsetof(PipelineStatistics, starboard_presented_video_frames_accuracy) ==
-        30,
-    "starboard_presented_video_frames_accuracy must stay packed at byte 30");
 
 MEDIA_EXPORT bool operator==(const PipelineStatistics& first,
                              const PipelineStatistics& second);

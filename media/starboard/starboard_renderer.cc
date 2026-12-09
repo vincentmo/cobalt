@@ -1144,45 +1144,43 @@ void StarboardRenderer::UpdateStatistics(
     last.total_video_frames_dropped = totals.total_video_frames_dropped;
   }
 
-  uint64_t sb_decoded = 0;
-  uint64_t sb_presented = 0;
-  bool has_sb_decoded = false;
-  bool has_sb_presented = false;
-  uint8_t sb_presented_accuracy = 0;
   bool capability_latched = false;
-  if (player_bridge_ &&
-      player_bridge_->GetVideoFrameMetrics(&sb_decoded, &has_sb_decoded,
-                                           &sb_presented, &has_sb_presented,
-                                           &sb_presented_accuracy)) {
-    if (has_sb_decoded) {
-      statistics.has_starboard_decoded_video_frames = true;
-      capability_latched |= !reported_starboard_decoded_capable_;
-      reported_starboard_decoded_capable_ = true;
-      if (sb_decoded > last_starboard_decoded_frames_) {
-        statistics.starboard_decoded_video_frames =
-            sb_decoded - last_starboard_decoded_frames_;
-        last_starboard_decoded_frames_ = sb_decoded;
+  if (player_bridge_) {
+    if (auto metrics = player_bridge_->GetVideoFrameMetrics()) {
+      if (metrics->decoded_video_frames.has_value()) {
+        const uint64_t sb_decoded = *metrics->decoded_video_frames;
+        statistics.has_starboard_decoded_video_frames = true;
+        capability_latched |= !reported_starboard_decoded_capable_;
+        reported_starboard_decoded_capable_ = true;
+        if (sb_decoded > last_starboard_decoded_frames_) {
+          statistics.starboard_decoded_video_frames =
+              sb_decoded - last_starboard_decoded_frames_;
+          last_starboard_decoded_frames_ = sb_decoded;
+        }
       }
-    }
-    if (has_sb_presented) {
-      if (sb_presented_accuracy >
-          kStarboardExtensionPresentedFramesAccuracyLowerBound) {
-        sb_presented_accuracy =
-            kStarboardExtensionPresentedFramesAccuracyUnknown;
-      }
-      statistics.has_starboard_presented_video_frames = true;
-      statistics.starboard_presented_video_frames_accuracy =
-          sb_presented_accuracy;
-      capability_latched |= !reported_starboard_presented_capable_;
-      reported_starboard_presented_capable_ = true;
-      if (sb_presented_accuracy > reported_starboard_presented_accuracy_) {
-        capability_latched = true;
-        reported_starboard_presented_accuracy_ = sb_presented_accuracy;
-      }
-      if (sb_presented > last_starboard_presented_frames_) {
-        statistics.starboard_presented_video_frames =
-            sb_presented - last_starboard_presented_frames_;
-        last_starboard_presented_frames_ = sb_presented;
+      if (metrics->presented_video_frames.has_value()) {
+        const uint64_t sb_presented = *metrics->presented_video_frames;
+        uint8_t sb_presented_accuracy =
+            metrics->presented_video_frames_accuracy;
+        if (sb_presented_accuracy >
+            kStarboardExtensionPresentedFramesAccuracyLowerBound) {
+          sb_presented_accuracy =
+              kStarboardExtensionPresentedFramesAccuracyUnknown;
+        }
+        statistics.has_starboard_presented_video_frames = true;
+        statistics.starboard_presented_video_frames_accuracy =
+            sb_presented_accuracy;
+        capability_latched |= !reported_starboard_presented_capable_;
+        reported_starboard_presented_capable_ = true;
+        if (sb_presented_accuracy > reported_starboard_presented_accuracy_) {
+          capability_latched = true;
+          reported_starboard_presented_accuracy_ = sb_presented_accuracy;
+        }
+        if (sb_presented > last_starboard_presented_frames_) {
+          statistics.starboard_presented_video_frames =
+              sb_presented - last_starboard_presented_frames_;
+          last_starboard_presented_frames_ = sb_presented;
+        }
       }
     }
   }
