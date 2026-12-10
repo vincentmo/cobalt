@@ -181,7 +181,8 @@ struct MEDIA_EXPORT PipelineStatistics {
   uint32_t video_frames_dropped = 0u;
   uint32_t video_frames_decoded_power_efficient = 0u;
   // Placed before audio_memory_usage to reuse existing struct padding before
-  // the 8-byte aligned fields.
+  // the 8-byte aligned fields. This only saves memory: all code accesses these
+  // fields by name, so moving them only changes sizeof(PipelineStatistics).
   bool has_starboard_decoded_video_frames = false;
   bool has_starboard_presented_video_frames = false;
   uint8_t starboard_presented_video_frames_accuracy = 0u;

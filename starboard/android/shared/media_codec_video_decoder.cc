@@ -326,6 +326,18 @@ uint8_t MediaCodecVideoDecoder::ClassifyPresentedFramesAccuracy(
   if (api_level >= 34) {
     return kStarboardExtensionPresentedFramesAccuracyExact;
   }
+  // Before API 34, how far OnFrameRendered callbacks can be trusted depends on
+  // which codec framework backs the MediaCodec instance:
+  // - Legacy OMX components ("OMX.*", driven by ACodec) track renders with
+  //   FrameRenderTracker. ACodec drops still-queued frames from that tracker
+  //   whenever the decoder returns an output buffer, so some displayed frames
+  //   never get a callback. Counts can only be too low, never too high, which
+  //   makes them a lower bound that is still useful as a liveness signal.
+  // - Codec2 components ("c2.*") may report a frame when it is queued to the
+  //   surface rather than when it is displayed, so counts can include frames
+  //   that were never shown. Their accuracy is unknown.
+  // - Tunnel mode callbacks come from the vendor's tunneled video path, not
+  //   ACodec's tracker, so the OMX reasoning above does not apply.
   if (!is_tunnel_mode && strncasecmp(canonical_name.c_str(), "omx.", 4) == 0) {
     return kStarboardExtensionPresentedFramesAccuracyLowerBound;
   }
