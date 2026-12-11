@@ -45,7 +45,6 @@
 #include "starboard/common/string.h"
 #include "starboard/configuration.h"
 #include "starboard/extension/experimental/experimental_features.h"
-#include "starboard/extension/experimental/player_metrics.h"
 #include "starboard/extension/player_settings.h"
 
 #if BUILDFLAG(COBALT_MEDIA_ENABLE_STARTUP_LATENCY_TRACKING)
@@ -58,15 +57,6 @@
 namespace media {
 
 namespace {
-
-// Clamps out-of-range Starboard C ABI accuracy values (> LowerBound) to
-// Unknown so invalid inputs cannot poison the std::max latch or fail Mojo
-// StructTraits validation.
-uint8_t NormalizePresentedFramesAccuracy(uint8_t accuracy) {
-  return accuracy <= kStarboardExtensionPresentedFramesAccuracyLowerBound
-             ? accuracy
-             : uint8_t{kStarboardExtensionPresentedFramesAccuracyUnknown};
-}
 
 using base::Time;
 using base::TimeDelta;
@@ -681,24 +671,11 @@ void SbPlayerBridge::Suspend() {
 
   // Also updates the frame counters with the final values from |player_|.
   preroll_timestamp_ = GetInfo().media_time;
-  // Snapshot native PlayerMetrics before DestroyPlayer() so counters remain
-  // monotonic across Suspend()/Resume() without flipping audio-only or legacy
-  // Evergreen players to non-null.
-  if (auto metrics = sbplayer_interface_->GetVideoFrameMetrics(player_)) {
-    if (metrics->decoded_video_frames.has_value()) {
-      base_starboard_decoded_frames_ += *metrics->decoded_video_frames;
-      has_cached_starboard_decoded_ = true;
-    }
-    if (metrics->presented_video_frames.has_value()) {
-      base_starboard_presented_frames_ += *metrics->presented_video_frames;
-      cached_starboard_presented_accuracy_ = std::max(
-          cached_starboard_presented_accuracy_,
-          NormalizePresentedFramesAccuracy(
-              metrics->presented_video_frames_accuracy));
-      has_cached_starboard_presented_ = true;
-    }
-    has_cached_starboard_metrics_ = true;
-  }
+  // TODO(b/326497953): If SbPlayerBridge-level Resume() is enabled, snapshot
+  // GetVideoFrameMetrics() here so the native frame counters stay monotonic
+  // like video_frames_decoded_. Today Chrobalt never resumes a suspended
+  // bridge: PipelineImpl destroys StarboardRenderer on suspend and accumulates
+  // per-renderer deltas, which keeps the counters monotonic.
   // The SbPlayer created on Resume() restarts its counters at 0.
   video_frames_decoded_.OnPlayerDestroyed();
   video_frames_dropped_.OnPlayerDestroyed();
@@ -1168,51 +1145,9 @@ std::optional<VideoFrameMetrics> SbPlayerBridge::GetVideoFrameMetrics() {
   DCHECK(task_runner_->RunsTasksInCurrentSequence());
 
   if (state_ == kSuspended || !SbPlayerIsValid(player_)) {
-    if (!has_cached_starboard_metrics_) {
-      return std::nullopt;
-    }
-    VideoFrameMetrics cached;
-    if (has_cached_starboard_decoded_) {
-      cached.decoded_video_frames = base_starboard_decoded_frames_;
-    }
-    if (has_cached_starboard_presented_) {
-      cached.presented_video_frames = base_starboard_presented_frames_;
-      cached.presented_video_frames_accuracy =
-          cached_starboard_presented_accuracy_;
-    }
-    return cached;
-  }
-
-  std::optional<VideoFrameMetrics> live =
-      sbplayer_interface_->GetVideoFrameMetrics(player_);
-  if (!live.has_value() && !has_cached_starboard_metrics_) {
     return std::nullopt;
   }
-
-  VideoFrameMetrics result;
-  const bool live_has_decoded =
-      live.has_value() && live->decoded_video_frames.has_value();
-  if (has_cached_starboard_decoded_ || live_has_decoded) {
-    result.decoded_video_frames =
-        base_starboard_decoded_frames_ +
-        (live_has_decoded ? *live->decoded_video_frames : 0);
-  }
-
-  const bool live_has_presented =
-      live.has_value() && live->presented_video_frames.has_value();
-  if (has_cached_starboard_presented_ || live_has_presented) {
-    result.presented_video_frames =
-        base_starboard_presented_frames_ +
-        (live_has_presented ? *live->presented_video_frames : 0);
-    const uint8_t live_accuracy =
-        live_has_presented
-            ? NormalizePresentedFramesAccuracy(
-                  live->presented_video_frames_accuracy)
-            : uint8_t{kStarboardExtensionPresentedFramesAccuracyUnknown};
-    result.presented_video_frames_accuracy =
-        std::max(cached_starboard_presented_accuracy_, live_accuracy);
-  }
-  return result;
+  return sbplayer_interface_->GetVideoFrameMetrics(player_);
 }
 
 void SbPlayerBridge::UpdateBounds() {

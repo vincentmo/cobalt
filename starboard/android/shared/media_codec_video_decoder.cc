@@ -446,13 +446,6 @@ MediaCodecVideoDecoder::MediaCodecVideoDecoder(
         kVideoFrameTrackerCapacity, ignore_stale_rendered_frames_after_seek_);
   }
 
-  // In tunneled playback, decoded video frames bypass MediaCodec output buffer
-  // callbacks and go directly from the hardware decoder to the display, so we
-  // cannot count decoded frames and must leave decodedVideoFrames unset (null).
-  if (metrics_state_ && !tunnel_mode_audio_session_id_) {
-    metrics_state_->SetHasDecodedVideoFrames(true);
-  }
-
   if (require_software_codec_) {
     SB_DCHECK_EQ(output_mode_, kSbPlayerOutputModeDecodeToTexture);
   }
@@ -981,6 +974,14 @@ Result<void> MediaCodecVideoDecoder::CreateMediaDecoder(
   if (result) {
     media_decoder_ = std::move(result.value());
     if (metrics_state_) {
+      // Latch only after a codec exists, so a failed initialization never
+      // exposes decodedVideoFrames == 0 instead of null. In tunneled playback,
+      // decoded frames bypass MediaCodec output buffer callbacks and go
+      // directly from the hardware decoder to the display, so they cannot be
+      // counted and decodedVideoFrames stays unset (null).
+      if (!tunnel_mode_audio_session_id_) {
+        metrics_state_->SetHasDecodedVideoFrames(true);
+      }
       const bool has_presented =
           output_mode_ == kSbPlayerOutputModePunchOut &&
           media_decoder_->IsFrameRenderedCallbackEnabled();

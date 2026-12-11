@@ -1393,6 +1393,58 @@ TEST_F(MediaCodecVideoDecoderTest,
 }
 
 TEST_F(MediaCodecVideoDecoderTest,
+       PlayerMetricsDecodedCapabilityLatchesOnlyAfterCodecCreation) {
+  ScopedForceAv1FpsCheck force_av1_fps_check;
+  PlayerMetricsState metrics_state;
+  auto factory = std::make_unique<FakeMediaCodecFactory>();
+  fake_factory_ = factory.get();
+
+  MediaCodecVideoDecoder::StreamConfig stream_config;
+  stream_config.video_stream_info = kAv1VideoStreamInfo;
+  stream_config.drm_system = kSbDrmSystemInvalid;
+  stream_config.output_mode = kSbPlayerOutputModePunchOut;
+  stream_config.decode_target_graphics_context_provider =
+      &fake_graphics_context_provider_;
+  stream_config.surface_view = dummy_surface_.obj();
+  stream_config.metrics_state = &metrics_state;
+
+  auto result = MediaCodecVideoDecoder::CreateForTesting(
+      std::move(factory), &job_queue_, stream_config,
+      MediaCodecVideoDecoder::TunnelModeConfig{},
+      MediaCodecVideoDecoder::PipelineConfig{},
+      MediaCodecVideoDecoder::PlatformOptions{});
+  ASSERT_TRUE(result);
+  decoder_ = std::move(result.value());
+  InitializeDecoder();
+
+  uint64_t decoded = 0;
+  bool has_decoded = true;
+  uint64_t presented = 0;
+  bool has_presented = false;
+  uint8_t accuracy = 0;
+
+  // Delayed AV1 init: no codec exists yet, so decodedVideoFrames stays null
+  // rather than reporting 0.
+  ASSERT_EQ(GetFakeVideoCodec(), nullptr);
+  metrics_state.Read(&decoded, &has_decoded, &presented, &has_presented,
+                     &accuracy);
+  EXPECT_FALSE(has_decoded);
+
+  decoder_->WriteInputBuffers(
+      {CreateDummyVideoInputBuffer(0, 1024, &kAv1VideoStreamInfo),
+       CreateDummyVideoInputBuffer(33'333, 1024, &kAv1VideoStreamInfo),
+       CreateDummyVideoInputBuffer(66'666, 1024, &kAv1VideoStreamInfo)});
+  ASSERT_NE(GetFakeVideoCodec(), nullptr);
+  metrics_state.Read(&decoded, &has_decoded, &presented, &has_presented,
+                     &accuracy);
+  EXPECT_TRUE(has_decoded);
+  EXPECT_EQ(decoded, 0u);
+
+  decoder_->ResetForTeardown();
+  decoder_.reset();
+}
+
+TEST_F(MediaCodecVideoDecoderTest,
        PlayerMetricsNullMetricsStateSkipsCodecQueriesAndFrameCounting) {
   auto factory = std::make_unique<FakeMediaCodecFactory>();
   factory->set_frame_rendered_callback_enabled_override(true);

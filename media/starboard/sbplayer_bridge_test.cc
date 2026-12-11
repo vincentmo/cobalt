@@ -412,7 +412,7 @@ TEST_F(SbPlayerBridgeStatisticsTest, FrameTotalsContinueAcrossSuspendResume) {
 }
 
 TEST_F(SbPlayerBridgeStatisticsTest,
-       StarboardFrameMetricsPersistMonotonicallyAcrossSuspendResume) {
+       StarboardFrameMetricsForwardLiveValuesAndAreUnavailableWhileSuspended) {
   SbPlayer first_player = CreateBridge();
   SetVideoFramesDecoded(first_player, 5);
   EXPECT_CALL(mock_sbplayer_interface_, GetVideoFrameMetrics(first_player))
@@ -428,43 +428,28 @@ TEST_F(SbPlayerBridgeStatisticsTest,
   EXPECT_EQ(metrics->presented_video_frames, 8u);
   EXPECT_EQ(metrics->presented_video_frames_accuracy, 2u);
 
-  // Suspend snapshots live metrics and accuracy before destroying first_player.
+  // No SbPlayer exists while suspended, so no native metrics are reported.
+  // In Chrobalt, PipelineImpl keeps the counters monotonic across
+  // background/foreground by accumulating per-renderer deltas.
   bridge_->Suspend();
-  metrics = bridge_->GetVideoFrameMetrics();
-  ASSERT_TRUE(metrics.has_value());
-  EXPECT_EQ(metrics->decoded_video_frames, 10u);
-  EXPECT_EQ(metrics->presented_video_frames, 8u);
-  EXPECT_EQ(metrics->presented_video_frames_accuracy, 2u);
+  EXPECT_FALSE(bridge_->GetVideoFrameMetrics().has_value());
 
-  // Resume with a new SbPlayer that initially hasn't published capabilities yet
-  // must keep cached capability non-null and monotonic, then add live deltas
-  // and preserve the std::max accuracy latch (never upgrading LowerBound ->
-  // Exact).
+  // A resumed bridge forwards the new SbPlayer's own counters.
   SbPlayer second_player = reinterpret_cast<SbPlayer>(new MockSbPlayer());
   EXPECT_CALL(mock_sbplayer_interface_, Create(_, _, _, _, _, _, _, _))
       .WillOnce(Return(second_player));
   bridge_->Resume(kSbWindowInvalid);
-
-  VideoFrameMetrics live_metrics;
   EXPECT_CALL(mock_sbplayer_interface_, GetVideoFrameMetrics(second_player))
-      .WillRepeatedly(
-          Invoke([&](SbPlayer /*player*/) { return live_metrics; }));
-
+      .WillRepeatedly(Return(VideoFrameMetrics{
+          .decoded_video_frames = 4u,
+          .presented_video_frames = 3u,
+          .presented_video_frames_accuracy = 1u,  // Exact
+      }));
   metrics = bridge_->GetVideoFrameMetrics();
   ASSERT_TRUE(metrics.has_value());
-  EXPECT_EQ(metrics->decoded_video_frames, 10u);
-  EXPECT_EQ(metrics->presented_video_frames, 8u);
-  EXPECT_EQ(metrics->presented_video_frames_accuracy, 2u);
-
-  live_metrics.decoded_video_frames = 4u;
-  live_metrics.presented_video_frames = 3u;
-  live_metrics.presented_video_frames_accuracy =
-      1u;  // Exact on resumed player must not downgrade 2.
-  metrics = bridge_->GetVideoFrameMetrics();
-  ASSERT_TRUE(metrics.has_value());
-  EXPECT_EQ(metrics->decoded_video_frames, 14u);
-  EXPECT_EQ(metrics->presented_video_frames, 11u);
-  EXPECT_EQ(metrics->presented_video_frames_accuracy, 2u);
+  EXPECT_EQ(metrics->decoded_video_frames, 4u);
+  EXPECT_EQ(metrics->presented_video_frames, 3u);
+  EXPECT_EQ(metrics->presented_video_frames_accuracy, 1u);
 }
 
 TEST_F(SbPlayerBridgeStatisticsTest,
@@ -476,77 +461,6 @@ TEST_F(SbPlayerBridgeStatisticsTest,
 
   bridge_->Suspend();
   EXPECT_FALSE(bridge_->GetVideoFrameMetrics().has_value());
-}
-
-TEST_F(SbPlayerBridgeStatisticsTest,
-       StarboardFrameMetricsNormalizeOutOfRangeAccuracy) {
-  SbPlayer first_player = CreateBridge();
-  SetVideoFramesDecoded(first_player, 5);
-
-  uint8_t raw_accuracy = 99;
-  EXPECT_CALL(mock_sbplayer_interface_, GetVideoFrameMetrics(first_player))
-      .WillRepeatedly(Invoke([&](SbPlayer /*player*/) {
-        return VideoFrameMetrics{
-            .decoded_video_frames = 4u,
-            .presented_video_frames = 3u,
-            .presented_video_frames_accuracy = raw_accuracy,
-        };
-      }));
-
-  std::optional<VideoFrameMetrics> metrics = bridge_->GetVideoFrameMetrics();
-  ASSERT_TRUE(metrics.has_value());
-  EXPECT_EQ(metrics->presented_video_frames_accuracy, 0u);
-
-  // Suspend with out-of-range accuracy must normalize to Unknown (0) rather
-  // than caching 99.
-  bridge_->Suspend();
-  metrics = bridge_->GetVideoFrameMetrics();
-  ASSERT_TRUE(metrics.has_value());
-  EXPECT_EQ(metrics->presented_video_frames_accuracy, 0u);
-
-  // Resume with valid Exact (1), then out-of-range (3) normalizes live accuracy
-  // to Unknown (0).
-  SbPlayer second_player = reinterpret_cast<SbPlayer>(new MockSbPlayer());
-  EXPECT_CALL(mock_sbplayer_interface_, Create(_, _, _, _, _, _, _, _))
-      .WillOnce(Return(second_player));
-  bridge_->Resume(kSbWindowInvalid);
-
-  uint8_t second_accuracy = 1;
-  EXPECT_CALL(mock_sbplayer_interface_, GetVideoFrameMetrics(second_player))
-      .WillRepeatedly(Invoke([&](SbPlayer /*player*/) {
-        return VideoFrameMetrics{
-            .decoded_video_frames = 2u,
-            .presented_video_frames = 2u,
-            .presented_video_frames_accuracy = second_accuracy,
-        };
-      }));
-
-  metrics = bridge_->GetVideoFrameMetrics();
-  ASSERT_TRUE(metrics.has_value());
-  EXPECT_EQ(metrics->presented_video_frames_accuracy, 1u);
-
-  second_accuracy = 3;
-  metrics = bridge_->GetVideoFrameMetrics();
-  ASSERT_TRUE(metrics.has_value());
-  EXPECT_EQ(metrics->presented_video_frames_accuracy, 0u);
-
-  // Suspend after valid Exact (1) caches 1; resuming with out-of-range (99)
-  // normalizes live accuracy to 0 and preserves cached Exact (1).
-  second_accuracy = 1;
-  bridge_->Suspend();
-  SbPlayer third_player = reinterpret_cast<SbPlayer>(new MockSbPlayer());
-  EXPECT_CALL(mock_sbplayer_interface_, Create(_, _, _, _, _, _, _, _))
-      .WillOnce(Return(third_player));
-  bridge_->Resume(kSbWindowInvalid);
-  EXPECT_CALL(mock_sbplayer_interface_, GetVideoFrameMetrics(third_player))
-      .WillRepeatedly(Return(VideoFrameMetrics{
-          .decoded_video_frames = 1u,
-          .presented_video_frames = 1u,
-          .presented_video_frames_accuracy = 99u,
-      }));
-  metrics = bridge_->GetVideoFrameMetrics();
-  ASSERT_TRUE(metrics.has_value());
-  EXPECT_EQ(metrics->presented_video_frames_accuracy, 1u);
 }
 
 // Repeated kSbPlayerStateInitialized statuses for the same SbPlayer must only

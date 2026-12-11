@@ -759,6 +759,15 @@ TEST_F(StarboardRendererTest,
   EXPECT_EQ(stats[0].starboard_decoded_video_frames, 10u);
   EXPECT_EQ(stats[0].starboard_presented_video_frames, 5u);
   EXPECT_EQ(stats[0].starboard_presented_video_frames_accuracy, 2u);
+
+  // A later lower accuracy from Starboard must not regress the reported value:
+  // posted statistics keep the latched LowerBound (2).
+  live_metrics.presented_video_frames = 15u;
+  live_metrics.presented_video_frames_accuracy = 1u;  // Exact
+  stats = PollStatistics();
+  ASSERT_EQ(stats.size(), 1u);
+  EXPECT_EQ(stats[0].starboard_presented_video_frames, 3u);
+  EXPECT_EQ(stats[0].starboard_presented_video_frames_accuracy, 2u);
 }
 
 TEST_F(StarboardRendererTest,

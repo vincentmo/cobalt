@@ -1168,14 +1168,16 @@ void StarboardRenderer::UpdateStatistics(
               kStarboardExtensionPresentedFramesAccuracyUnknown;
         }
         statistics.has_starboard_presented_video_frames = true;
-        statistics.starboard_presented_video_frames_accuracy =
-            sb_presented_accuracy;
         capability_latched |= !reported_starboard_presented_capable_;
         reported_starboard_presented_capable_ = true;
         if (sb_presented_accuracy > reported_starboard_presented_accuracy_) {
           capability_latched = true;
           reported_starboard_presented_accuracy_ = sb_presented_accuracy;
         }
+        // Report the latched value so accuracy never moves back toward Exact
+        // or Unknown for direct RendererClient consumers.
+        statistics.starboard_presented_video_frames_accuracy =
+            reported_starboard_presented_accuracy_;
         if (sb_presented > last_starboard_presented_frames_) {
           statistics.starboard_presented_video_frames =
               sb_presented - last_starboard_presented_frames_;
