@@ -83,6 +83,7 @@ class MediaCodec {
     int max_input_size = 0;
     bool skip_video_frames_over_60_fps = false;
     bool enable_frame_renderer_listener = false;
+    bool enable_frame_rendered_counter_only = false;
     bool require_secured_decoder = false;
     bool require_software_codec = false;
     std::optional<int> tunnel_mode_audio_session_id;
@@ -111,6 +112,7 @@ class MediaCodec {
                                    bool is_transient,
                                    const std::string& error_message) = 0;
     virtual void OnMediaCodecFrameRendered(int64_t presentation_time_us) = 0;
+    virtual void OnMediaCodecFramesPresented(uint32_t delta) = 0;
     virtual void OnMediaCodecFirstTunnelFrameReady() = 0;
   };
 
@@ -188,6 +190,14 @@ class DefaultMediaCodecFactory : public MediaCodec::Factory {
  public:
   DefaultMediaCodecFactory() = default;
   ~DefaultMediaCodecFactory() override = default;
+
+  // Returns whether NdkMediaCodec can be used for the given Android API level
+  // and video codec options.
+  static bool CanUseNdkMediaCodec(
+      int api_level,
+      const MediaCodec::VideoPlatformOptions& platform_options,
+      const jni_zero::JavaRef<jobject>& j_media_crypto,
+      const SbMediaColorMetadata* color_metadata);
 
   std::unique_ptr<MediaCodec> CreateAudioMediaCodec(
       const AudioStreamInfo& audio_stream_info,

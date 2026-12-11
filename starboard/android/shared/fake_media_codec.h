@@ -95,6 +95,7 @@ class FakeMediaCodec : public MediaCodec {
                                int64_t pts,
                                int size);
   void SimulateFrameRendered(int64_t presentation_time_us);
+  void SimulateFramesPresented(uint32_t delta);
   void SetFrameRenderedCallbackEnabled(bool enabled);
   void SetCanonicalName(std::string canonical_name);
   size_t is_frame_rendered_callback_enabled_calls() const {

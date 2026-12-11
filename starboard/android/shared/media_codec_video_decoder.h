@@ -111,6 +111,7 @@ class MediaCodecVideoDecoder : public VideoDecoder,
     bool enable_flush_during_seek = false;
     bool use_dual_threads = true;
     ExperimentalFeatures experimental_features;
+    bool enable_frame_rendered_counter_pre_api34 = false;
   };
 
   struct PlatformOptions {
@@ -206,6 +207,7 @@ class MediaCodecVideoDecoder : public VideoDecoder,
 
   void TryToSignalPrerollForTunnelMode();
   void OnFrameRendered(int64_t frame_timestamp);
+  void OnFramesPresented(uint32_t delta);
   void OnFirstTunnelFrameReady();
   void OnTunnelModeCheckForNeedMoreInput();
 
@@ -273,6 +275,7 @@ class MediaCodecVideoDecoder : public VideoDecoder,
   std::unique_ptr<DrmSystem> drm_system_to_enforce_tunnel_mode_;
 
   PlayerMetricsState* const metrics_state_;
+  const bool enable_frame_rendered_counter_pre_api34_;
   const bool is_video_frame_tracker_enabled_;
   std::unique_ptr<VideoFrameTracker> video_frame_tracker_;
 

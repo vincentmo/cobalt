@@ -55,10 +55,46 @@ class NdkMediaCodec : public MediaCodec {
       const jni_zero::JavaRef<jobject>& j_media_crypto,
       const SbMediaColorMetadata* color_metadata,
       bool enable_frame_renderer_listener,
+      bool require_frame_rendered_callback,
       bool require_secured_decoder,
       bool require_software_codec,
       int max_video_input_size,
       bool query_canonical_name);
+
+  using SetOnFrameRenderedCallbackFn =
+      media_status_t (*)(AMediaCodec*, AMediaCodecOnFrameRendered, void*);
+
+  // Registers the frame-rendered callback (if requested) using |register_fn|
+  // (which may be nullptr on API < 33) and writes whether registration
+  // succeeded to |out_callback_enabled|. Returns false iff
+  // |require_frame_rendered_callback| is true and the callback could not be
+  // registered (missing symbol or non-AMEDIA_OK status).
+  static bool RegisterFrameRenderedCallback(
+      AMediaCodec* codec,
+      void* userdata,
+      bool enable_frame_renderer_listener,
+      bool require_frame_rendered_callback,
+      SetOnFrameRenderedCallbackFn register_fn,
+      bool* out_callback_enabled);
+
+  // Scoped override for AMediaCodec_setOnFrameRenderedCallback used by
+  // NdkMediaCodec::Create() in unit tests to deterministically exercise
+  // missing-symbol and failed-registration fallback paths across API levels.
+  class ScopedSetOnFrameRenderedCallbackOverrideForTesting {
+   public:
+    explicit ScopedSetOnFrameRenderedCallbackOverrideForTesting(
+        SetOnFrameRenderedCallbackFn fn);
+    ~ScopedSetOnFrameRenderedCallbackOverrideForTesting();
+
+    ScopedSetOnFrameRenderedCallbackOverrideForTesting(
+        const ScopedSetOnFrameRenderedCallbackOverrideForTesting&) = delete;
+    void operator=(
+        const ScopedSetOnFrameRenderedCallbackOverrideForTesting&) = delete;
+
+   private:
+    const bool previous_active_;
+    const SetOnFrameRenderedCallbackFn previous_fn_;
+  };
 
   explicit NdkMediaCodec(PassKey<NdkMediaCodec>,
                          Handler* handler,
@@ -110,6 +146,8 @@ class NdkMediaCodec : public MediaCodec {
   AMediaCodec* codec_ = nullptr;
   int fps_ = 0;
   double playback_rate_ = 1.0;
+  bool has_async_notify_callback_ = false;
+  bool is_started_ = false;
   bool is_frame_rendered_callback_enabled_ = false;
   std::string canonical_name_;
 };

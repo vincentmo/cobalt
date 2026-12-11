@@ -113,11 +113,13 @@ class MediaCodecBridge : public MediaCodec {
   void OnMediaCodecFrameRendered(JNIEnv* env,
                                  jlong presentation_time_us,
                                  jlong render_at_system_time_ns);
+  void OnMediaCodecFramesPresented(JNIEnv* env, jint delta);
   void OnMediaCodecFirstTunnelFrameReady(JNIEnv* env);
 
  private:
   Handler* const handler_;
   bool is_frame_rendered_callback_enabled_ = false;
+  bool enable_frame_rendered_counter_only_ = false;
   std::string canonical_name_;
   jni_zero::ScopedJavaGlobalRef<jobject> j_media_codec_bridge_ = NULL;
 
