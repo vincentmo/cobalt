@@ -58,7 +58,7 @@ class MediaCodecBridgeBuilder {
             mediaCodec,
             decoderName,
             TunnelModeAudioSessionId.NONE,
-            /* enableFrameRendererListener= */ false);
+            FrameRenderedCallbackMode.DISABLED);
 
     byte[][] csds = {};
     boolean frameHasAdtsHeader = false;
